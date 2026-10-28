@@ -85,6 +85,69 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await plugin._client.close()
 
+    async def test_simultaneous_push_subscriptions_create_only_one_job(self):
+        import asyncio
+
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        class SlowCron(_FakeCron):
+            async def add_basic_job(self, **kwargs):
+                job = await super().add_basic_job(**kwargs)
+                entered.set()
+                await release.wait()
+                return job
+
+        cron = SlowCron()
+        plugin = self._push_plugin(cron)
+        first = asyncio.create_task(plugin._aihot_push(_Event("a"), "on"))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            second = asyncio.create_task(plugin._aihot_push(_Event("b"), "on"))
+            await asyncio.sleep(0)
+            self.assertFalse(second.done())
+            release.set()
+            await asyncio.gather(first, second)
+            self.assertEqual(len(cron.added), 1)
+            self.assertEqual(plugin._push_targets, ["a", "b"])
+            await plugin.initialize()
+            self.assertEqual(len(cron.added), 1)
+            await plugin._aihot_push(_Event("a"), "clear")
+            self.assertEqual(cron.deleted, ["job-1"])
+        finally:
+            release.set()
+            await plugin._client.close()
+
+    async def test_push_on_waits_for_last_unsubscribe_to_finish(self):
+        import asyncio
+
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        class SlowCron(_FakeCron):
+            async def delete_job(self, job_id):
+                entered.set()
+                await release.wait()
+                await super().delete_job(job_id)
+
+        cron = SlowCron()
+        plugin = self._push_plugin(cron)
+        try:
+            await plugin._aihot_push(_Event("a"), "on")
+            off = asyncio.create_task(plugin._aihot_push(_Event("a"), "off"))
+            await asyncio.wait_for(entered.wait(), 1)
+            on = asyncio.create_task(plugin._aihot_push(_Event("b"), "on"))
+            await asyncio.sleep(0)
+            self.assertFalse(on.done())
+            release.set()
+            _, reply = await asyncio.gather(off, on)
+            self.assertIn("开启", reply)
+            self.assertEqual(plugin._push_targets, ["b"])
+            self.assertTrue(plugin.config["push_enable"])
+            self.assertEqual(plugin._push_job_id, "job-2")
+            self.assertEqual(cron.deleted, ["job-1"])
+        finally:
+            release.set()
+            await plugin.terminate()
+
     async def test_push_clear_keeps_state_when_job_delete_fails(self) -> None:
         cron = _FakeCron(fail_delete=True)
         plugin = self._push_plugin(cron)

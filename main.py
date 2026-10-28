@@ -258,12 +258,13 @@ class AihotPlugin(Star):
         target = str(getattr(event, "unified_msg_origin", "") or "").strip()
         if action == "status":
             return event.plain_result(self._push_status_text(target))
-        if action == "on":
-            return event.plain_result(await self._push_on(event, target))
-        if action == "off":
-            return event.plain_result(await self._push_off(target))
-        if action == "clear":
-            return event.plain_result(await self._push_clear())
+        async with self._push_lock:
+            if action == "on":
+                return event.plain_result(await self._push_on(event, target))
+            if action == "off":
+                return event.plain_result(await self._push_off(target))
+            if action == "clear":
+                return event.plain_result(await self._push_clear())
         return event.plain_result(
             "用法：/aihot push on 为本会话开启每日推送；off 关闭本会话；"
             "status 查看状态；clear 清空所有推送会话。"
@@ -445,6 +446,7 @@ class AihotPlugin(Star):
         self._reset_monitor = self._make_reset_monitor()
         self._push_targets: list[str] = []
         self._push_job_id: str | None = None
+        self._push_lock = asyncio.Lock()
         self._sleep = asyncio.sleep
         self._clock = time.monotonic
         self._last_query_at: dict[str, float] = {}
@@ -457,6 +459,10 @@ class AihotPlugin(Star):
             self._client = AihotClient(logger=self.logger)
             self._reset_monitor = self._make_reset_monitor()
         await self._reset_monitor.restore()
+        async with self._push_lock:
+            await self._restore_push()
+
+    async def _restore_push(self) -> None:
         self._push_targets = await self._load_push_targets()
         if not self.config.get("push_enable", False):
             return
@@ -474,8 +480,11 @@ class AihotPlugin(Star):
 
     async def terminate(self) -> None:
         await self._reset_monitor.close()
-        if not await self._unschedule_push():
-            self.logger.error("AI HOT push cleanup failed during plugin termination.")
+        async with self._push_lock:
+            if not await self._unschedule_push():
+                self.logger.error(
+                    "AI HOT push cleanup failed during plugin termination."
+                )
         await self._client.close()
 
     def _make_reset_monitor(self) -> ResetMonitor:
@@ -498,16 +507,17 @@ class AihotPlugin(Star):
         """Schedule the daily job through CronJobManager's public API.
 
         One job delivers to every stored target, so adding or removing a
-        target never needs rescheduling.
+        target never needs rescheduling. Callers hold ``_push_lock``.
         """
 
+        if self._push_job_id is not None:
+            return True
         hh, mm, tz = self._push_schedule()
         cron = getattr(self.context, "cron_manager", None)
         add_basic_job = getattr(cron, "add_basic_job", None)
         if not callable(add_basic_job):
             self.logger.error("AI HOT push scheduling API is unavailable.")
             return False
-        old_job_id = self._push_job_id
         try:
             job_result = add_basic_job(
                 name=PUSH_JOB_ID,
@@ -526,35 +536,9 @@ class AihotPlugin(Star):
             self.logger.error("AI HOT push scheduler returned no job id.")
             return False
 
-        if old_job_id and old_job_id != new_job_id:
-            delete_job = getattr(cron, "delete_job", None)
-            if not callable(delete_job):
-                self.logger.error("AI HOT push cleanup API is unavailable.")
-                await self._rollback_new_job(cron, new_job_id)
-                return False
-            try:
-                result = delete_job(old_job_id)
-                if inspect.isawaitable(result):
-                    await result
-            except Exception as exc:  # noqa: BLE001
-                self.logger.error("AI HOT old push job cleanup failed: %s", exc)
-                await self._rollback_new_job(cron, new_job_id)
-                return False
-
         self._push_job_id = new_job_id
         self.logger.info("AI HOT scheduled daily push at %02d:%02d (%s).", hh, mm, tz)
         return True
-
-    async def _rollback_new_job(self, cron, job_id: str) -> None:
-        delete_job = getattr(cron, "delete_job", None)
-        if not callable(delete_job):
-            return
-        try:
-            result = delete_job(job_id)
-            if inspect.isawaitable(result):
-                await result
-        except Exception as exc:  # noqa: BLE001
-            self.logger.error("AI HOT new push job rollback failed: %s", exc)
 
     async def _unschedule_push(self) -> bool:
         cron = getattr(self.context, "cron_manager", None)
