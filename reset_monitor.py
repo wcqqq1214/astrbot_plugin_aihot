@@ -46,7 +46,14 @@ def _legacy_fingerprint(event: dict) -> str:
 
 
 class ResetMonitor:
-    """Own one session subscription and acknowledge only successful sends."""
+    """Own one session subscription and acknowledge only successful sends.
+
+    Locking: ``_config_lock`` serialises enable/disable, ``_poll_lock``
+    serialises checks, and ``_state_lock`` guards each persisted write.  A
+    configuration change bumps ``_generation`` so a check that is still
+    running cannot write stale state back, and disabling never waits for a
+    slow network call or delivery.
+    """
 
     def __init__(
         self,
@@ -67,7 +74,10 @@ class ResetMonitor:
         self._send = send
         self._logger = logger
         self.state: dict | None = None
-        self._lock = asyncio.Lock()
+        self._config_lock = asyncio.Lock()
+        self._poll_lock = asyncio.Lock()
+        self._state_lock = asyncio.Lock()
+        self._generation = 0
         self._task: asyncio.Task | None = None
         self._clock = clock
         self._show_links = show_links
@@ -100,10 +110,11 @@ class ResetMonitor:
     async def enable(self, target: str) -> None:
         if not target.strip():
             raise ValueError("target session is required")
-        async with self._lock:
+        async with self._config_lock:
             if self.state and self.state["target"] == target:
                 self._start()
                 return
+            # A failed baseline read leaves the previous subscription intact.
             data = await self.client.get_codex_resets()
             state = {
                 "version": 1,
@@ -112,21 +123,39 @@ class ResetMonitor:
                     event["id"]: _fingerprint(event) for event in data["events"]
                 },
             }
-            await self._save_state(RESET_STATE_KV, state)
-            self.state = state
+            await self.close()
+            async with self._state_lock:
+                self._generation += 1
+                await self._save_state(RESET_STATE_KV, state)
+                self.state = state
             self._last_full_sync = self._clock()
             self._start()
 
     async def disable(self) -> None:
-        async with self._lock:
-            await self._delete_state(RESET_STATE_KV)
-            self.state = None
+        async with self._config_lock:
+            # Cancelling the loop interrupts any check that is waiting on the
+            # network or a delivery, so disabling returns promptly.
+            await self.close()
+            async with self._state_lock:
+                self._generation += 1
+                await self._delete_state(RESET_STATE_KV)
+                self.state = None
 
     async def close(self) -> None:
-        if self._task is not None:
-            self._task.cancel()
-            await asyncio.gather(self._task, return_exceptions=True)
-            self._task = None
+        task, self._task = self._task, None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _store(self, generation: int, state: dict) -> bool:
+        """Persist ``state`` unless the subscription changed meanwhile."""
+
+        async with self._state_lock:
+            if generation != self._generation:
+                return False
+            await self._save_state(RESET_STATE_KV, state)
+            self.state = state
+            return True
 
     async def _loop(self) -> None:
         while True:
@@ -146,9 +175,11 @@ class ResetMonitor:
     async def poll(self, *, full: bool | None = None) -> None:
         """Check for changes; ``full`` forces or skips a full snapshot read."""
 
-        async with self._lock:
-            if self.state is None:
+        async with self._poll_lock:
+            base = self.state
+            if base is None:
                 return
+            generation = self._generation
             if full is None:
                 full = self._full_sync_due()
             if full:
@@ -156,8 +187,8 @@ class ResetMonitor:
                 self._last_full_sync = self._clock()
             else:
                 data = await self.client.get_recent_codex_resets()
-            target = self.state["target"]
-            previous = self.state["fingerprints"]
+            target = base["target"]
+            previous = base["fingerprints"]
             if full:
                 # Replace the full snapshot so withdrawn entries do not linger.
                 current = {event["id"] for event in data["events"]}
@@ -187,10 +218,9 @@ class ResetMonitor:
                     raise AihotError("No platform accepted the reset notification")
                 acknowledged[event["id"]] = fingerprint
                 # Persist each success so a later send failure retries only the rest.
-                state = {**self.state, "fingerprints": dict(acknowledged)}
-                await self._save_state(RESET_STATE_KV, state)
-                self.state = state
-            state = {**self.state, "fingerprints": acknowledged}
-            if state != self.state:
-                await self._save_state(RESET_STATE_KV, state)
-                self.state = state
+                base = {**base, "fingerprints": dict(acknowledged)}
+                if not await self._store(generation, base):
+                    return
+            state = {**base, "fingerprints": acknowledged}
+            if state != base:
+                await self._store(generation, state)

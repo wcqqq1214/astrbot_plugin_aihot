@@ -620,6 +620,29 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         await restored.restore()
         self.assertIsNone(restored._task)
 
+    async def test_disable_does_not_wait_for_a_stuck_delivery(self):
+        import asyncio
+
+        await self.monitor.enable("session")
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_send(target, text):
+            entered.set()
+            await release.wait()
+            return True
+
+        self.send.side_effect = slow_send
+        self.payload["events"].append(self.event("new"))
+        poll = asyncio.create_task(self.monitor.poll())
+        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(self.monitor.disable(), 1)
+        self.assertEqual(self.stored, {})
+        release.set()
+        await poll
+        self.assertEqual(self.stored, {})
+        self.assertIsNone(self.monitor.state)
+
     async def test_concurrent_polls_do_not_duplicate_and_close_cancels_loop(self):
         import asyncio
 
