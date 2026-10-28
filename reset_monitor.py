@@ -5,12 +5,18 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import time
 
 from .client import AihotError
 from .formatter import format_codex_resets
 
 RESET_STATE_KV = "aihot_reset_watch"
-POLL_SECONDS = 300
+# Upstream collects every 10 minutes and allows one read per client per
+# 10 minutes on the reset endpoints.
+POLL_SECONDS = 600
+# Regular checks use the recent window; a periodic full snapshot reconciles
+# withdrawn events, which the recent window cannot reveal.
+FULL_SYNC_SECONDS = 6 * 60 * 60
 
 
 def _fingerprint(event: dict) -> str:
@@ -35,7 +41,15 @@ class ResetMonitor:
     """Own one session subscription and acknowledge only successful sends."""
 
     def __init__(
-        self, client, *, load_state, save_state, delete_state, send, logger
+        self,
+        client,
+        *,
+        load_state,
+        save_state,
+        delete_state,
+        send,
+        logger,
+        clock=time.monotonic,
     ) -> None:
         self.client = client
         self._load_state = load_state
@@ -46,6 +60,8 @@ class ResetMonitor:
         self.state: dict | None = None
         self._lock = asyncio.Lock()
         self._task: asyncio.Task | None = None
+        self._clock = clock
+        self._last_full_sync: float | None = None
 
     async def restore(self) -> None:
         state = await self._load_state(RESET_STATE_KV, None)
@@ -88,6 +104,7 @@ class ResetMonitor:
             }
             await self._save_state(RESET_STATE_KV, state)
             self.state = state
+            self._last_full_sync = self._clock()
             self._start()
 
     async def disable(self) -> None:
@@ -110,16 +127,34 @@ class ResetMonitor:
             except Exception as exc:  # noqa: BLE001 - keep monitoring after failures
                 self._logger.error("AI HOT reset watch check failed: %s", exc)
 
-    async def poll(self) -> None:
+    def _full_sync_due(self) -> bool:
+        return (
+            self._last_full_sync is None
+            or self._clock() - self._last_full_sync >= FULL_SYNC_SECONDS
+        )
+
+    async def poll(self, *, full: bool | None = None) -> None:
+        """Check for changes; ``full`` forces or skips a full snapshot read."""
+
         async with self._lock:
             if self.state is None:
                 return
-            data = await self.client.get_codex_resets()
+            if full is None:
+                full = self._full_sync_due()
+            if full:
+                data = await self.client.get_codex_resets()
+                self._last_full_sync = self._clock()
+            else:
+                data = await self.client.get_recent_codex_resets()
             target = self.state["target"]
             previous = self.state["fingerprints"]
-            # Replace the full snapshot so withdrawn entries do not linger.
-            current = {event["id"] for event in data["events"]}
-            acknowledged = {k: v for k, v in previous.items() if k in current}
+            if full:
+                # Replace the full snapshot so withdrawn entries do not linger.
+                current = {event["id"] for event in data["events"]}
+                acknowledged = {k: v for k, v in previous.items() if k in current}
+            else:
+                # The recent window omits older events; keep their baseline.
+                acknowledged = dict(previous)
             for event in data["events"]:
                 fingerprint = _fingerprint(event)
                 old_fingerprint = previous.get(event["id"])

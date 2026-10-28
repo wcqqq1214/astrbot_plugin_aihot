@@ -25,7 +25,13 @@ BASE_URL = "https://aihot.news"
 THROTTLE_SECONDS: dict[str, int] = {
     "/api/v1/items": 60,
     "/api/v1/hot-topics": 300,
-    "/api/v1/codex-resets": 300,
+    "/api/v1/codex-resets": 600,
+}
+# Published per-client read limits.  The Codex reset endpoints allow one read
+# per client every 10 minutes (the upstream collection cadence), so cached
+# copies are never revalidated sooner, whatever s-maxage says.
+MIN_FRESHNESS_SECONDS: dict[str, int] = {
+    "/api/v1/codex-resets": 600,
 }
 DEFAULT_THROTTLE_SECONDS = 30
 DEFAULT_STALE_IF_ERROR_SECONDS = 300
@@ -141,6 +147,33 @@ def _cache_control_seconds(header: str | None, pattern: re.Pattern[str]) -> int 
     return int(match.group(1))
 
 
+def _validate_reset_snapshot(data: dict) -> dict:
+    """Reject reset snapshots that could corrupt deduplication state."""
+
+    events = data.get("events")
+    if (
+        data.get("schemaVersion") != 1
+        or not isinstance(events, list)
+        or any(
+            not isinstance(event, dict)
+            or not isinstance(event.get("id"), str)
+            or not event["id"]
+            or event.get("type") not in ("direct_reset", "reset_credit")
+            or event.get("status") not in ("announced", "confirmed")
+            or not isinstance(event.get("posts"), list)
+            or any(not isinstance(post, dict) for post in event["posts"])
+            or any(
+                event.get(key) is not None and not isinstance(event[key], dict)
+                for key in ("schedule", "presentation", "estimate")
+            )
+            for event in events
+        )
+        or len({event["id"] for event in events}) != len(events)
+    ):
+        raise AihotError("AI HOT returned an invalid Codex reset snapshot")
+    return data
+
+
 class AihotClient:
     """Thin, spec-compliant client for the AI HOT API v1.
 
@@ -187,12 +220,19 @@ class AihotClient:
         self._inflight.clear()
         await self._http.aclose()
 
-    def _default_freshness(self, path: str) -> int:
+    @staticmethod
+    def _match_prefix(path: str, table: dict[str, int], default: int) -> int:
         endpoint = urlsplit(path).path
-        for prefix, seconds in THROTTLE_SECONDS.items():
+        for prefix, seconds in table.items():
             if endpoint == prefix or endpoint.startswith(prefix + "/"):
                 return seconds
-        return DEFAULT_THROTTLE_SECONDS
+        return default
+
+    def _default_freshness(self, path: str) -> int:
+        return self._match_prefix(path, THROTTLE_SECONDS, DEFAULT_THROTTLE_SECONDS)
+
+    def _freshness_floor(self, path: str) -> int:
+        return self._match_prefix(path, MIN_FRESHNESS_SECONDS, 0)
 
     def _can_use_cache(self, cached: dict[str, Any], now: float) -> bool:
         return now - cached["at"] < cached["s_maxage"]
@@ -211,6 +251,7 @@ class AihotClient:
         *,
         fallback: dict[str, Any] | None = None,
         default_s_maxage: int = DEFAULT_THROTTLE_SECONDS,
+        min_s_maxage: int = 0,
     ) -> dict[str, Any]:
         cache_control = response.headers.get("cache-control")
         s_maxage = _cache_control_seconds(cache_control, _S_MAXAGE_RE)
@@ -219,10 +260,13 @@ class AihotClient:
         entry = {
             "data": data,
             "at": completed_at,
-            "s_maxage": (
-                s_maxage
-                if s_maxage is not None
-                else (previous or {}).get("s_maxage", default_s_maxage)
+            "s_maxage": max(
+                min_s_maxage,
+                (
+                    s_maxage
+                    if s_maxage is not None
+                    else (previous or {}).get("s_maxage", default_s_maxage)
+                ),
             ),
             "stale_if_error": (
                 stale_if_error
@@ -350,6 +394,7 @@ class AihotClient:
                     time.monotonic(),
                     fallback=cached,
                     default_s_maxage=self._default_freshness(path),
+                    min_s_maxage=self._freshness_floor(path),
                 )
                 return data
 
@@ -362,7 +407,7 @@ class AihotClient:
                         cache_control, _STALE_IF_ERROR_RE
                     )
                     if s_maxage is not None:
-                        current["s_maxage"] = s_maxage
+                        current["s_maxage"] = max(s_maxage, self._freshness_floor(path))
                     if stale_if_error is not None:
                         current["stale_if_error"] = stale_if_error
                     etag = response.headers.get("etag")
@@ -468,31 +513,22 @@ class AihotClient:
         return await self._get("/api/v1/hot-topics")
 
     async def get_codex_resets(self) -> dict:
-        """Fetch the complete reset calendar snapshot without query parameters."""
+        """Fetch the complete reset calendar snapshot without query parameters.
 
-        data = await self._get("/api/v1/codex-resets")
-        events = data.get("events")
-        if (
-            data.get("schemaVersion") != 1
-            or not isinstance(events, list)
-            or any(
-                not isinstance(event, dict)
-                or not isinstance(event.get("id"), str)
-                or not event["id"]
-                or event.get("type") not in ("direct_reset", "reset_credit")
-                or event.get("status") not in ("announced", "confirmed")
-                or not isinstance(event.get("posts"), list)
-                or any(not isinstance(post, dict) for post in event["posts"])
-                or any(
-                    event.get(key) is not None and not isinstance(event[key], dict)
-                    for key in ("schedule", "presentation", "estimate")
-                )
-                for event in events
-            )
-            or len({event["id"] for event in events}) != len(events)
-        ):
-            raise AihotError("AI HOT returned an invalid Codex reset snapshot")
-        return data
+        Upstream allows one read per client every 10 minutes; the client cache
+        enforces that floor.  Use :meth:`get_recent_codex_resets` for polling.
+        """
+
+        return _validate_reset_snapshot(await self._get("/api/v1/codex-resets"))
+
+    async def get_recent_codex_resets(self) -> dict:
+        """Fetch the polling window: events updated in the last 7 Beijing days.
+
+        Events outside ``historyFrom`` are omitted, so absence from this
+        response does not mean an event was withdrawn.
+        """
+
+        return _validate_reset_snapshot(await self._get("/api/v1/codex-resets/recent"))
 
     # ----------------------------------------------------------------- stories
 
@@ -503,7 +539,9 @@ class AihotClient:
         if not public_id:
             raise ValueError("public_id is required")
         if len(public_id) > MAX_PUBLIC_ID_CHARS:
-            raise ValueError(f"public_id must be at most {MAX_PUBLIC_ID_CHARS} characters")
+            raise ValueError(
+                f"public_id must be at most {MAX_PUBLIC_ID_CHARS} characters"
+            )
         if public_id in (".", ".."):
             raise ValueError("public_id is invalid")
         # Encode as one opaque path segment so user input cannot add path

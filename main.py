@@ -28,12 +28,13 @@ from .formatter import (
     format_latest_codex_reset,
     format_story,
 )
-from .reset_monitor import ResetMonitor
+from .reset_monitor import POLL_SECONDS, ResetMonitor
 
 PUSH_JOB_ID = "aihot_daily_push"
 PUSH_TARGET_KV = "aihot_push_target"
 DEFAULT_PUSH_TIME = "08:00"
 DEFAULT_PUSH_TZ = "Asia/Shanghai"
+POLL_MINUTES = POLL_SECONDS // 60
 
 
 class _NotBareAihotFilter(CustomFilter):
@@ -64,7 +65,7 @@ def _help_text() -> str:
         "· /aihot push on 开启实验性每日推送（管理员）\n"
         "· /aihot push off 关闭实验性每日推送（管理员）\n"
         "\n推送首次必须在目标会话执行 push on；当前仅保存一个目标，后一次开启会覆盖前一次。"
-        "\n重置监控每 5 分钟检查，首次开启不推送历史；独立保存一个目标会话。"
+        f"\n重置监控每 {POLL_MINUTES} 分钟检查，首次开启不推送历史；独立保存一个目标会话。"
         "\n" + ATTR_TEXT
     )
 
@@ -196,7 +197,7 @@ class AihotPlugin(Star):
                 else "其他会话"
             )
             return event.plain_result(
-                f"AI HOT 重置监控：已开启，目标为{location}，每 5 分钟检查。"
+                f"AI HOT 重置监控：已开启，目标为{location}，每 {POLL_MINUTES} 分钟检查。"
             )
         if action not in ("on", "off"):
             return event.plain_result("用法：/aihot resetwatch on/off/status")
@@ -214,7 +215,7 @@ class AihotPlugin(Star):
             self.logger.error("AI HOT reset watch configuration failed: %s", exc)
             return event.plain_result("重置监控设置失败，请查看插件日志后重试。")
         return event.plain_result(
-            "已开启 AI HOT 重置监控，每 5 分钟检查并通知本会话；"
+            f"已开启 AI HOT 重置监控，每 {POLL_MINUTES} 分钟检查并通知本会话；"
             "首次开启不推送历史记录，仅保存一个目标会话。"
         )
 

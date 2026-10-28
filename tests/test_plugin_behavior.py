@@ -188,7 +188,10 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         }
         self.stored = {}
         self.client = SimpleNamespace(
-            get_codex_resets=AsyncMock(side_effect=lambda: self.copy(self.payload))
+            get_codex_resets=AsyncMock(side_effect=lambda: self.copy(self.payload)),
+            get_recent_codex_resets=AsyncMock(
+                side_effect=lambda: self.copy(self.payload)
+            ),
         )
         self.send = AsyncMock(return_value=True)
         self.logger = logging.getLogger("test.reset_monitor")
@@ -355,9 +358,28 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
     async def test_withdrawal_replaces_snapshot_without_false_confirmation(self):
         await self.monitor.enable("session")
         self.payload["events"] = []
-        await self.monitor.poll()
+        await self.monitor.poll(full=True)
         self.assertEqual(self.monitor.state["fingerprints"], {})
         self.send.assert_not_awaited()
+
+    async def test_regular_checks_poll_recent_window_and_keep_older_baseline(self):
+        await self.monitor.enable("session")
+        self.client.get_codex_resets.reset_mock()
+        self.payload["events"] = [self.event("new")]
+        await self.monitor.poll()
+        self.client.get_codex_resets.assert_not_awaited()
+        self.client.get_recent_codex_resets.assert_awaited_once()
+        self.send.assert_awaited_once()
+        self.assertEqual(set(self.monitor.state["fingerprints"]), {"old", "new"})
+
+    async def test_restored_monitor_reconciles_with_a_full_snapshot_first(self):
+        await self.monitor.enable("session")
+        await self.monitor.close()
+        restored = self.make_monitor()
+        await restored.restore()
+        self.client.get_codex_resets.reset_mock()
+        await restored.poll()
+        self.client.get_codex_resets.assert_awaited_once()
 
     async def test_repeated_enable_keeps_pending_changes_and_target_switch_seeds_baseline(
         self,

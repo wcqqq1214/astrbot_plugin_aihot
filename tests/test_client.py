@@ -30,12 +30,55 @@ class AihotClientBehaviorTests(unittest.IsolatedAsyncioTestCase):
         api = await self._client(handler)
         try:
             self.assertEqual(await api.get_codex_resets(), payload)
+            # s-maxage=0 cannot shorten the published 10-minute read limit.
+            self.assertEqual(await api.get_codex_resets(), payload)
+            self.assertEqual(self.calls, 1)
+            self._age_cache(api, 601)
             self.assertEqual(await api.get_codex_resets(), payload)
             await api.get_codex_resets()
             self.assertEqual(self.calls, 2)
-            self.assertEqual(api._default_freshness("/api/v1/codex-resets"), 300)
+            self.assertEqual(api._default_freshness("/api/v1/codex-resets"), 600)
         finally:
             await api.close()
+
+    async def test_recent_reset_window_is_validated_and_rate_limited(self) -> None:
+        payload = {
+            "schemaVersion": 1,
+            "historyFrom": "2026-10-19T00:00:00+08:00",
+            "events": [
+                {
+                    "id": "one",
+                    "type": "direct_reset",
+                    "status": "announced",
+                    "estimate": None,
+                    "posts": [],
+                }
+            ],
+        }
+
+        def handler(request):
+            self.calls += 1
+            self.assertEqual(request.url.path, "/api/v1/codex-resets/recent")
+            return httpx.Response(
+                200, json=payload, headers={"cache-control": "s-maxage=60"}
+            )
+
+        api = await self._client(handler)
+        try:
+            self.assertEqual(await api.get_recent_codex_resets(), payload)
+            self._age_cache(api, 120)
+            await api.get_recent_codex_resets()
+            self.assertEqual(self.calls, 1)
+            self._age_cache(api, 600)
+            await api.get_recent_codex_resets()
+            self.assertEqual(self.calls, 2)
+        finally:
+            await api.close()
+
+    @staticmethod
+    def _age_cache(api: client.AihotClient, seconds: float) -> None:
+        for entry in api._cache.values():
+            entry["at"] -= seconds
 
     async def test_reset_snapshot_rejects_invalid_data_before_deduplication(
         self,
