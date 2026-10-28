@@ -343,6 +343,23 @@ class FormatterBehaviorTests(unittest.TestCase):
         self.assertTrue(format_items(few, 5, title="搜索“x”").startswith("搜索“x”"))
         self.assertIn("另有 5 条未显示", format_items(items, 5))
 
+    def test_truncation_keeps_whole_lines_and_links(self) -> None:
+        items = [
+            {
+                "title": f"item-{i}",
+                "summary": "s" * 700,
+                "links": {"aihot": f"https://aihot.news/items/{i:04d}" + "x" * 900},
+            }
+            for i in range(30)
+        ]
+        text = format_items({"items": items}, 30)
+        self.assertLessEqual(len(text), MAX_MESSAGE_CHARS)
+        self.assertIn("因消息长度限制", text)
+        self.assertTrue(text.endswith(ATTR_TEXT))
+        for line in text.split("\n"):
+            if "https://aihot.news/items/" in line:
+                self.assertTrue(line.endswith("x" * 900), line[-20:])
+
 
 if __name__ == "__main__":
     unittest.main()

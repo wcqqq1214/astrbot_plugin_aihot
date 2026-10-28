@@ -114,7 +114,18 @@ def _finish(lines: list[str], *, omitted: int = 0, show_links: bool = True) -> s
     if len(result) <= MAX_MESSAGE_CHARS:
         return result
     notice = "\n…（因消息长度限制，部分内容未显示）\n\n" + attribution
-    return result[: MAX_MESSAGE_CHARS - len(notice)].rstrip() + notice
+    budget = MAX_MESSAGE_CHARS - len(notice)
+    # Cut at a line boundary so a URL or field is never left half-printed.
+    kept: list[str] = []
+    used = 0
+    for line in result.split("\n"):
+        cost = len(line) + (1 if kept else 0)
+        if used + cost > budget:
+            break
+        kept.append(line)
+        used += cost
+    head = "\n".join(kept).rstrip() if kept else result[:budget].rstrip()
+    return head + notice
 
 
 def format_items(
