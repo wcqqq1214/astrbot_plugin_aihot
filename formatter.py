@@ -417,8 +417,11 @@ def format_latest_codex_reset(data: dict, *, show_links: bool = True) -> str:
     events = _dicts(data.get("events"))
     latest = max(events, key=_reset_event_time) if events else None
     return format_codex_resets(
-        {**data, "events": [latest] if latest else []}, 1, show_links=show_links
-    ).replace("Codex 重置记录", "Codex 最新重置", 1)
+        {**data, "events": [latest] if latest else []},
+        1,
+        title="Codex 最新重置",
+        show_links=show_links,
+    )
 
 
 _RESET_TYPE_LABELS = {
@@ -577,6 +580,7 @@ def format_codex_resets(
     show: int = 5,
     *,
     notification: bool = False,
+    title: str = "Codex 重置记录",
     show_links: bool = True,
 ) -> str:
     """Render reset events in snapshot order, preserving timing semantics."""
@@ -584,7 +588,7 @@ def format_codex_resets(
     events = data.get("events") or []
     visible = min(max(1, show), MAX_RESET_EVENTS, len(events))
     lines = [
-        "AI HOT · Tibo / Codex 重置记录（北京时间）",
+        f"AI HOT · Tibo / {title}（北京时间）",
         f"上游最近核验：{_beijing_time(data.get('checkedAt'))}",
     ]
     if notification:

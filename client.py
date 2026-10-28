@@ -228,16 +228,18 @@ class AihotClient:
             follow_redirects=True,
             headers={"User-Agent": USER_AGENT},
         )
-        # url -> data, completed timestamp, freshness and stale-if-error data
+        # url -> data, completed timestamp, freshness, stale-if-error and ETag
         self._cache: dict[str, dict[str, Any]] = {}
-        # Kept separately for compatibility with callers that inspect ETags.
-        self._etags: dict[str, str] = {}
         self._inflight: dict[str, asyncio.Task[dict[str, Any]]] = {}
         self._closed = False
         # Monotonic deadline of the latest server back-pressure signal.
         self._backoff_until = 0.0
         # A test seam that also makes all sleeps easy to audit.
         self._sleep: Callable[[float], Awaitable[None]] = sleep or asyncio.sleep
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
 
     async def close(self) -> None:
         """Close the underlying HTTP client and release all in-flight state."""
@@ -317,13 +319,9 @@ class AihotClient:
                     "stale_if_error", DEFAULT_STALE_IF_ERROR_SECONDS
                 )
             ),
+            "etag": response.headers.get("etag") or None,
         }
         self._cache[url] = entry
-        etag = response.headers.get("etag")
-        if etag:
-            self._etags[url] = etag
-        else:
-            self._etags.pop(url, None)
         self._evict_cache()
         return entry
 
@@ -334,11 +332,9 @@ class AihotClient:
             u for u, e in self._cache.items() if not self._can_use_stale(e, now)
         ]:
             self._cache.pop(url, None)
-            self._etags.pop(url, None)
         while len(self._cache) > MAX_CACHE_ENTRIES:
             oldest_url = min(self._cache, key=lambda key: self._cache[key]["at"])
             self._cache.pop(oldest_url, None)
-            self._etags.pop(oldest_url, None)
 
     def _stale_result(
         self,
@@ -395,8 +391,10 @@ class AihotClient:
         retry_429 = 0
         retry_5xx = 0
         headers: dict[str, str] = {}
-        if self._etags.get(url):
-            headers["If-None-Match"] = self._etags[url]
+        # Revalidate only with the entry a 304 would refer to.
+        etag = (cached or self._cache.get(url) or {}).get("etag")
+        if etag:
+            headers["If-None-Match"] = etag
 
         while True:
             try:
@@ -463,7 +461,7 @@ class AihotClient:
                         current["stale_if_error"] = stale_if_error
                     etag = response.headers.get("etag")
                     if etag:
-                        self._etags[url] = etag
+                        current["etag"] = etag
                     current["at"] = time.monotonic()
                     return current["data"]
                 raise AihotNotModified(

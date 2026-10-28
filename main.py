@@ -450,12 +450,12 @@ class AihotPlugin(Star):
         self._last_query_at: dict[str, float] = {}
 
     async def initialize(self) -> None:
-        """Recreate the HTTP client and restore a valid scheduled push."""
+        """Restore reset watch and a valid scheduled push."""
 
-        await self._reset_monitor.close()
-        await self._client.close()
-        self._client = AihotClient(logger=self.logger)
-        self._reset_monitor = self._make_reset_monitor()
+        if self._client.closed:
+            # Re-activation after terminate() needs a fresh HTTP client.
+            self._client = AihotClient(logger=self.logger)
+            self._reset_monitor = self._make_reset_monitor()
         await self._reset_monitor.restore()
         self._push_targets = await self._load_push_targets()
         if not self.config.get("push_enable", False):

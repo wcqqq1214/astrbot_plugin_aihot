@@ -393,6 +393,21 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await plugin._client.close()
 
+    async def test_initialize_reuses_client_and_recovers_after_terminate(self):
+        plugin = self._push_plugin(cron=None)
+        client = plugin._client
+        await plugin.initialize()
+        self.assertIs(plugin._client, client)
+        await plugin.terminate()
+        self.assertTrue(client.closed)
+        await plugin.initialize()
+        try:
+            self.assertIsNot(plugin._client, client)
+            self.assertFalse(plugin._client.closed)
+            self.assertIs(plugin._reset_monitor.client, plugin._client)
+        finally:
+            await plugin.terminate()
+
     async def test_handlers_are_registered_on_plugin_module(self) -> None:
         from astrbot.core.star.star_handler import star_handlers_registry
 

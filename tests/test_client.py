@@ -89,7 +89,6 @@ class AihotClientBehaviorTests(unittest.IsolatedAsyncioTestCase):
             self._age_cache(api, 121)
             await api.get_items(q="second")
             self.assertEqual(len(api._cache), 1)
-            self.assertEqual(len(api._etags), 0)
             for i in range(client.MAX_CACHE_ENTRIES + 5):
                 await api.get_items(q=f"query-{i}")
             self.assertEqual(len(api._cache), client.MAX_CACHE_ENTRIES)
