@@ -216,6 +216,69 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await plugin._client.close()
 
+    async def test_push_waits_for_todays_daily_and_checks_delivery(self) -> None:
+        from datetime import datetime
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from zoneinfo import ZoneInfo
+
+        today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+        sent = []
+
+        class Context:
+            async def send_message(self, target, chain):
+                sent.append((target, chain.get_plain_text()))
+                return False
+
+        plugin = self.AihotPlugin(Context(), {"push_include_hot": False})
+        sleeps = []
+
+        async def sleep(seconds):
+            sleeps.append(seconds)
+
+        plugin._sleep = sleep
+        index_dates = iter(["2000-01-01", "2000-01-01", today])
+        plugin._client = SimpleNamespace(
+            get_dailies=AsyncMock(
+                side_effect=lambda limit: {"items": [{"date": next(index_dates)}]}
+            ),
+            get_daily=AsyncMock(return_value={"report": {"date": today}}),
+            get_latest_daily=AsyncMock(),
+        )
+        warnings = []
+        plugin.logger = SimpleNamespace(
+            warning=lambda *args: warnings.append(args),
+            error=lambda *args: None,
+        )
+        await plugin._run_push("target")
+        self.assertEqual(len(sleeps), 2)
+        plugin._client.get_daily.assert_awaited_once_with(today)
+        plugin._client.get_latest_daily.assert_not_awaited()
+        self.assertIn(today, sent[0][1])
+        self.assertNotIn("暂未发布", sent[0][1])
+        self.assertTrue(any("no running platform" in w[0] for w in warnings))
+
+    async def test_push_falls_back_to_newest_daily_with_a_note(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        plugin = self.AihotPlugin(SimpleNamespace(), {"push_include_hot": False})
+
+        async def sleep(seconds):
+            return None
+
+        plugin._sleep = sleep
+        plugin._client = SimpleNamespace(
+            get_dailies=AsyncMock(return_value={"items": [{"date": "2000-01-01"}]}),
+            get_daily=AsyncMock(),
+            get_latest_daily=AsyncMock(return_value={"report": {"date": "2000-01-01"}}),
+        )
+        chain = await plugin._build_push_message()
+        text = chain.get_plain_text()
+        self.assertIn("今日日报暂未发布", text)
+        self.assertIn("2000-01-01", text)
+        plugin._client.get_daily.assert_not_awaited()
+
     async def test_handlers_are_registered_on_plugin_module(self) -> None:
         from astrbot.core.star.star_handler import star_handlers_registry
 

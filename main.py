@@ -12,6 +12,7 @@ import asyncio
 import functools
 import inspect
 import math
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from astrbot.api import AstrBotConfig
@@ -40,6 +41,12 @@ POLL_MINUTES = POLL_SECONDS // 60
 # Upper bound for a chat command waiting on AI HOT.  The shared request keeps
 # honouring Retry-After in the background and fills the cache for later.
 INTERACTIVE_TIMEOUT_SECONDS = 20.0
+# Daily reports are dated on the Asia/Shanghai calendar and published around
+# 08:00.  A push that fires before publication re-checks for a while before
+# falling back to the newest report.
+DAILY_TIMEZONE = "Asia/Shanghai"
+PUSH_DAILY_RETRIES = 6
+PUSH_DAILY_RETRY_SECONDS = 300
 
 
 class _NotBareAihotFilter(CustomFilter):
@@ -235,6 +242,7 @@ class AihotPlugin(Star):
         self._reset_monitor = self._make_reset_monitor()
         self._push_target: str | None = None
         self._push_job_id: str | None = None
+        self._sleep = asyncio.sleep
 
     async def initialize(self) -> None:
         """Recreate the HTTP client and restore a valid scheduled push."""
@@ -366,17 +374,52 @@ class AihotPlugin(Star):
             self.logger.warning("AI HOT push: nothing to send, skipped.")
             return
         try:
-            await self.context.send_message(target, chain)
+            delivered = await self.context.send_message(target, chain)
         except Exception as exc:  # noqa: BLE001 - never break scheduler loop
             self.logger.error("AI HOT push to %s failed: %s", target, exc)
+            return
+        if delivered is False:
+            self.logger.warning(
+                "AI HOT push: no running platform matches target %s.", target
+            )
+
+    async def _fetch_push_daily(self) -> tuple[dict | None, bool]:
+        """Return today's report, or the newest one once retries run out.
+
+        The second value tells whether the report is dated today.
+        """
+
+        today = datetime.now(ZoneInfo(DAILY_TIMEZONE)).date().isoformat()
+        for attempt in range(PUSH_DAILY_RETRIES + 1):
+            try:
+                index = await self._client.get_dailies(limit=1)
+                entries = index.get("items")
+                newest = entries[0] if isinstance(entries, list) and entries else {}
+                if isinstance(newest, dict) and newest.get("date") == today:
+                    # A dated URL is stable, unlike /dailies/latest.
+                    return await self._client.get_daily(today), True
+            except AihotError as exc:
+                self.logger.warning("AI HOT push: daily index unavailable: %s", exc)
+            if attempt < PUSH_DAILY_RETRIES:
+                await self._sleep(PUSH_DAILY_RETRY_SECONDS)
+        self.logger.warning(
+            "AI HOT push: today's daily (%s) is not published; using the newest.",
+            today,
+        )
+        try:
+            return await self._client.get_latest_daily(), False
+        except AihotError as exc:
+            self.logger.warning("AI HOT push: latest daily unavailable: %s", exc)
+            return None, False
 
     async def _build_push_message(self) -> MessageChain | None:
         parts: list[str] = []
-        try:
-            daily = await self._client.get_latest_daily()
-            parts.append(format_daily(daily))
-        except AihotError as exc:
-            self.logger.warning("AI HOT push: latest daily unavailable: %s", exc)
+        daily, is_today = await self._fetch_push_daily()
+        if daily is not None:
+            text = format_daily(daily)
+            if not is_today:
+                text = "今日日报暂未发布，以下为最近一期。\n\n" + text
+            parts.append(text)
         if self.config.get("push_include_hot", True):
             try:
                 hot = await self._client.get_hot_topics()
