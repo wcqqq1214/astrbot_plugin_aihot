@@ -556,7 +556,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.payload["events"][0]["updatedAt"] = "2026-09-14T00:00:00+08:00"
         await self.monitor.poll()
         self.send.assert_not_awaited()
-        self.assertNotIn("posts", str(self.stored))
+        self.assertNotIn("fullText", str(self.stored))
 
     async def test_new_event_confirmation_and_source_correction_notify_once(self):
         await self.monitor.enable("session")
@@ -784,6 +784,77 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.client.get_recent_codex_resets.assert_awaited_once()
         self.send.assert_awaited_once()
         self.assertEqual(set(self.monitor.fingerprints("session")), {"old", "new"})
+
+    async def test_full_and_recent_source_windows_do_not_replay_updates(self):
+        self.payload["events"][0]["posts"] = [
+            {
+                "publishedAt": "2026-10-28T00:00:00+08:00",
+                "url": "https://source/new",
+                "text": "New source",
+            },
+            {
+                "publishedAt": "2026-10-18T00:00:00+08:00",
+                "url": "https://source/old",
+                "text": "Old source",
+            },
+        ]
+
+        def recent():
+            data = self.copy(self.payload)
+            data["historyFrom"] = "2026-10-21T00:00:00+08:00"
+            data["events"][0]["posts"] = data["events"][0]["posts"][:1]
+            return data
+
+        self.client.get_recent_codex_resets.side_effect = recent
+        await self.monitor.enable("session")
+        for full in (False, True, False):
+            await self.monitor.poll(full=full)
+        self.send.assert_not_awaited()
+        self.payload["events"][0]["posts"][0]["text"] = "Corrected new source"
+        await self.monitor.poll(full=False)
+        self.send.assert_awaited_once()
+        for full in (True, False):
+            await self.monitor.poll(full=full)
+        self.send.assert_awaited_once()
+        self.payload["events"][0]["posts"][1]["text"] = "Corrected old source"
+        await self.monitor.poll(full=True)
+        self.assertEqual(self.send.await_count, 2)
+        await self.monitor.poll(full=False)
+        self.assertEqual(self.send.await_count, 2)
+        await self.monitor.close()
+        restored = self.make_monitor()
+        await restored.restore()
+        await restored.poll(full=True)
+        await restored.poll(full=False)
+        self.assertEqual(self.send.await_count, 2)
+        saved = str(self.stored)
+        self.assertNotIn("Corrected", saved)
+        self.assertNotIn("https://source", saved)
+
+    async def test_recent_source_withdrawal_inside_window_still_notifies(self):
+        self.payload["historyFrom"] = "2026-10-21T00:00:00+08:00"
+        self.payload["events"][0]["posts"] = [
+            {
+                "publishedAt": "2026-10-28T00:00:00+08:00",
+                "url": "https://source/new",
+                "text": "Source",
+            },
+        ]
+        await self.monitor.enable("session")
+        self.payload["events"][0]["posts"] = []
+        await self.monitor.poll(full=False)
+        self.send.assert_awaited_once()
+        await self.monitor.poll(full=True)
+        self.send.assert_awaited_once()
+
+    async def test_hidden_source_edits_stay_silent(self):
+        self.payload["events"][0]["posts"] = [
+            {"url": f"https://source/{i}", "text": "Source"} for i in range(4)
+        ]
+        await self.monitor.enable("session")
+        self.payload["events"][0]["posts"][3]["text"] = "Hidden correction"
+        await self.monitor.poll(full=True)
+        self.send.assert_not_awaited()
 
     async def test_restored_monitor_reconciles_with_a_full_snapshot_first(self):
         await self.monitor.enable("session")

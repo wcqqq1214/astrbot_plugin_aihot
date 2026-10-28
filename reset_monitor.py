@@ -9,7 +9,7 @@ import time
 from datetime import UTC, datetime
 
 from .client import AihotError
-from .formatter import codex_reset_view, iter_reset_notifications
+from .formatter import MAX_RESET_POSTS, codex_reset_view, iter_reset_notifications
 
 RESET_STATE_KV = "aihot_reset_watch"
 STATE_VERSION = 2
@@ -47,6 +47,86 @@ def _legacy_fingerprint(event: dict) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _digest(value) -> str:
+    return hashlib.sha256(
+        json.dumps(value, ensure_ascii=False, sort_keys=True).encode()
+    ).hexdigest()
+
+
+def _source_view(event: dict) -> dict:
+    """Keep only hashes and source times, never source text or URLs.
+
+    Per-post hashes let a recent response omit older posts without pretending
+    they were deleted. Hidden post edits remain silent, as in the renderer.
+    """
+
+    view = codex_reset_view(event)
+    posts = []
+    for index, post in enumerate(event.get("posts") or []):
+        rendered = codex_reset_view({"posts": [post]})["posts"][0]
+        identity = (
+            post.get("id")
+            or post.get("url")
+            or (
+                (post.get("publishedAt"), post.get("stage"))
+                if post.get("publishedAt")
+                else (post.get("stage"), index)
+            )
+        )
+        posts.append(
+            {
+                "key": _digest(identity),
+                "at": str(post.get("publishedAt") or ""),
+                "hash": _digest(rendered),
+                "visible": index < MAX_RESET_POSTS,
+            }
+        )
+    return {
+        "fields": _digest(
+            {
+                key: value
+                for key, value in view.items()
+                if key not in ("posts", "postCount")
+            }
+        ),
+        "posts": posts,
+    }
+
+
+def _timestamp(value: str) -> datetime | None:
+    try:
+        moment = datetime.fromisoformat(value)
+        return moment if moment.tzinfo is not None else None
+    except ValueError:
+        return None
+
+
+def _merge_source_view(previous: dict, current: dict, history_from: str | None) -> dict:
+    cutoff = _timestamp(history_from or "")
+    if cutoff is None:
+        return current
+    present = {post["key"] for post in current["posts"]}
+    retained = [
+        post
+        for post in previous["posts"]
+        if post["key"] not in present
+        and ((at := _timestamp(post["at"])) is None or at < cutoff)
+    ]
+    return {**current, "posts": [*current["posts"], *retained]}
+
+
+def _source_changed(previous: dict, current: dict) -> bool:
+    if previous["fields"] != current["fields"]:
+        return True
+    before = {post["key"]: post for post in previous["posts"]}
+    after = {post["key"]: post for post in current["posts"]}
+    return before.keys() != after.keys() or any(
+        (post["visible"] or before[key]["visible"])
+        and post["hash"] != before[key]["hash"]
+        for key, post in after.items()
+    )
+
+
 def _valid_fingerprints(value) -> bool:
     return isinstance(value, dict) and all(
         isinstance(key, str) and isinstance(fp, str) for key, fp in value.items()
@@ -76,6 +156,24 @@ def _parse_state(state) -> dict | None:
             return None
         if not isinstance(subscription, dict) or not _valid_fingerprints(
             subscription.get("fingerprints")
+        ):
+            return None
+        views = subscription.get("source_views", {})
+        if not isinstance(views, dict) or any(
+            not isinstance(key, str)
+            or not isinstance(view, dict)
+            or not isinstance(view.get("fields"), str)
+            or not isinstance(view.get("posts"), list)
+            or any(
+                not isinstance(post, dict)
+                or any(
+                    not isinstance(post.get(field), str)
+                    for field in ("key", "at", "hash")
+                )
+                or not isinstance(post.get("visible"), bool)
+                for post in view["posts"]
+            )
+            for key, view in views.items()
         ):
             return None
     return state if subscriptions else None
@@ -164,7 +262,12 @@ class ResetMonitor:
             baseline = {event["id"]: _fingerprint(event) for event in data["events"]}
             async with self._state_lock:
                 subscriptions = dict((self.state or {}).get("subscriptions", {}))
-                subscriptions[target] = {"fingerprints": baseline}
+                subscriptions[target] = {
+                    "fingerprints": baseline,
+                    "source_views": {
+                        event["id"]: _source_view(event) for event in data["events"]
+                    },
+                }
                 state = {"version": STATE_VERSION, "subscriptions": subscriptions}
                 await self._save_state(RESET_STATE_KV, state)
                 self.state = state
@@ -204,20 +307,26 @@ class ResetMonitor:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    async def _ack(self, target: str, fingerprints: dict[str, str]) -> bool:
+    async def _ack(
+        self, target: str, fingerprints: dict[str, str], source_views: dict
+    ) -> bool:
         """Persist one session's baseline if it is still subscribed."""
 
         async with self._state_lock:
             subscriptions = (self.state or {}).get("subscriptions", {})
             if target not in subscriptions:
                 return False
-            if subscriptions[target]["fingerprints"] == fingerprints:
+            subscription = {
+                "fingerprints": dict(fingerprints),
+                "source_views": dict(source_views),
+            }
+            if subscriptions[target] == subscription:
                 return True
             state = {
                 "version": STATE_VERSION,
                 "subscriptions": {
                     **subscriptions,
-                    target: {"fingerprints": dict(fingerprints)},
+                    target: subscription,
                 },
             }
             await self._save_state(RESET_STATE_KV, state)
@@ -275,6 +384,12 @@ class ResetMonitor:
 
     async def _deliver(self, target: str, data: dict, full: bool) -> None:
         previous = self.fingerprints(target)
+        previous_views = (
+            (self.state or {})
+            .get("subscriptions", {})
+            .get(target, {})
+            .get("source_views", {})
+        )
         if full:
             # Replace the full snapshot so withdrawn entries do not linger.
             current = {event["id"] for event in data["events"]}
@@ -282,21 +397,37 @@ class ResetMonitor:
         else:
             # The recent window omits older events; keep their baseline.
             acknowledged = dict(previous)
+        acknowledged_views = {
+            key: view for key, view in previous_views.items() if key in acknowledged
+        }
         changed: list[dict] = []
         pending: dict[str, str] = {}
+        pending_views: dict[str, dict] = {}
         for event in data["events"]:
             fingerprint = _fingerprint(event)
             old_fingerprint = previous.get(event["id"])
-            if old_fingerprint == fingerprint:
-                continue
-            if old_fingerprint is not None and (
-                old_fingerprint.startswith(_RENDERED_TEXT_PREFIX)
-                or old_fingerprint == _legacy_fingerprint(event)
+            view = _source_view(event)
+            old_view = previous_views.get(event["id"])
+            if old_view is not None:
+                view = _merge_source_view(
+                    old_view, view, None if full else data.get("historyFrom")
+                )
+                unchanged = not _source_changed(old_view, view)
+            else:
+                unchanged = old_fingerprint == fingerprint
+            if unchanged or (
+                old_fingerprint is not None
+                and (
+                    old_fingerprint.startswith(_RENDERED_TEXT_PREFIX)
+                    or old_fingerprint == _legacy_fingerprint(event)
+                )
             ):
                 acknowledged[event["id"]] = fingerprint
+                acknowledged_views[event["id"]] = view
                 continue
             changed.append(event)
             pending[event["id"]] = fingerprint
+            pending_views[event["id"]] = view
         if changed:
             for text, completed in iter_reset_notifications(
                 {**data, "events": changed},
@@ -305,8 +436,11 @@ class ResetMonitor:
                 delivered = await self._send(target, text)
                 if delivered is False:
                     # Keep silent adoptions; incomplete events retry next check.
-                    await self._ack(target, acknowledged)
+                    await self._ack(target, acknowledged, acknowledged_views)
                     raise AihotError("No platform accepted the reset notification")
                 acknowledged.update({key: pending[key] for key in completed})
-                await self._ack(target, acknowledged)
-        await self._ack(target, acknowledged)
+                acknowledged_views.update(
+                    {key: pending_views[key] for key in completed}
+                )
+                await self._ack(target, acknowledged, acknowledged_views)
+        await self._ack(target, acknowledged, acknowledged_views)
