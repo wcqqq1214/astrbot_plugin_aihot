@@ -274,6 +274,7 @@ class ResetMonitor:
             if target in self.targets:
                 self._start()
                 return False
+            first_subscription = not self.targets
             # A failed baseline read leaves existing subscriptions intact.
             data = await self.client.get_codex_resets()
             baseline = {event["id"]: _fingerprint(event) for event in data["events"]}
@@ -289,7 +290,7 @@ class ResetMonitor:
                 await self._save_state(RESET_STATE_KV, state)
                 self.state = state
                 self._generations[target] = object()
-            if self._last_full_sync is None:
+            if first_subscription:
                 self._last_full_sync = self._clock()
             self._start()
             return True
@@ -398,7 +399,6 @@ class ResetMonitor:
             full = self._full_sync_due()
         if full:
             data = await self.client.get_codex_resets()
-            self._last_full_sync = self._clock()
         else:
             data = await self.client.get_recent_codex_resets()
         failures: list[BaseException] = []
@@ -411,7 +411,13 @@ class ResetMonitor:
                 )
                 failures.append(exc)
         if failures:
+            if full:
+                # A failed page may contain an old event absent from /recent.
+                # Retry the full snapshot next round, preserving per-session acks.
+                self._last_full_sync = None
             raise failures[0]
+        if full:
+            self._last_full_sync = self._clock()
 
     async def _deliver(
         self, target: str, generation: object, data: dict, full: bool

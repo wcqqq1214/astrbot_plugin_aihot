@@ -758,6 +758,31 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f"EVENT-{i}!", text)
         self.assertEqual(len(self.monitor.fingerprints("session")), 36)
 
+    async def test_failed_full_snapshot_delivery_retries_old_events_next_poll(self):
+        await self.monitor.enable("a")
+        await self.monitor.enable("b")
+        self.payload["events"][0]["title"] = "Corrected older event"
+        self.client.get_recent_codex_resets.side_effect = lambda: {"events": []}
+
+        async def send(target, text):
+            if target == "b":
+                raise RuntimeError("delivery failed")
+            return True
+
+        self.send.side_effect = send
+        with self.assertRaises(RuntimeError):
+            await self.monitor.poll(full=True)
+        # A new session must not postpone the existing session's pending retry.
+        await self.monitor.enable("c")
+        self.client.get_codex_resets.reset_mock()
+        self.send.reset_mock(side_effect=True)
+        self.send.return_value = True
+        await self.monitor.poll()
+        self.client.get_codex_resets.assert_awaited_once()
+        self.send.assert_awaited_once()
+        self.assertEqual(self.send.call_args.args[0], "b")
+        self.assertIn("Corrected older event", self.send.call_args.args[1])
+
     async def test_restore_preserves_baseline_and_reports_changes_while_stopped(self):
         await self.monitor.enable("session")
         await self.monitor.close()
