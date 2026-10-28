@@ -449,6 +449,21 @@ def _pick(obj: dict, keys: tuple[str, ...]) -> dict:
     return {key: obj.get(key) for key in keys}
 
 
+def codex_reset_post_view(post: dict) -> dict:
+    """Resolve the bounded fields displayed for one source post."""
+
+    return {
+        "stage": _clip(post.get("stage"), 80),
+        "publishedAt": post.get("publishedAt") or None,
+        "text": _clip(
+            next(
+                (post.get(key) for key in _RESET_POST_TEXT_KEYS if post.get(key)), None
+            )
+        ),
+        "url": _clip(post.get("url"), MAX_LINK_CHARS),
+    }
+
+
 def codex_reset_view(event: dict) -> dict:
     """Resolve exactly the source values one reset entry displays.
 
@@ -502,24 +517,7 @@ def codex_reset_view(event: dict) -> dict:
         "occurredOn": _clip(event.get("occurredOn"), 80),
         "confirmedAt": event.get("confirmedAt") or None,
         "confirmationNote": confirmation_note,
-        "posts": [
-            {
-                "stage": _clip(post.get("stage"), 80),
-                "publishedAt": post.get("publishedAt") or None,
-                "text": _clip(
-                    next(
-                        (
-                            post.get(key)
-                            for key in _RESET_POST_TEXT_KEYS
-                            if post.get(key)
-                        ),
-                        None,
-                    )
-                ),
-                "url": _clip(post.get("url"), MAX_LINK_CHARS),
-            }
-            for post in posts[:MAX_RESET_POSTS]
-        ],
+        "posts": [codex_reset_post_view(post) for post in posts[:MAX_RESET_POSTS]],
         "postCount": len(posts),
         "url": _clip(event.get("url"), MAX_LINK_CHARS),
     }

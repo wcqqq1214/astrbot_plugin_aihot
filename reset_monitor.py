@@ -9,7 +9,12 @@ import time
 from datetime import UTC, datetime
 
 from .client import AihotAPIError, AihotDataError, AihotError
-from .formatter import MAX_RESET_POSTS, codex_reset_view, iter_reset_notifications
+from .formatter import (
+    MAX_RESET_POSTS,
+    codex_reset_post_view,
+    codex_reset_view,
+    iter_reset_notifications,
+)
 
 RESET_STATE_KV = "aihot_reset_watch"
 STATE_VERSION = 2
@@ -63,7 +68,7 @@ def _source_view(event: dict) -> dict:
     view = codex_reset_view(event)
     posts = []
     for index, post in enumerate(event.get("posts") or []):
-        rendered = codex_reset_view({"posts": [post]})["posts"][0]
+        rendered = codex_reset_post_view(post)
         identity = (
             post.get("id")
             or post.get("url")
@@ -118,14 +123,20 @@ def _merge_source_view(previous: dict, current: dict, history_from: str | None) 
 
 
 def _source_changed(previous: dict, current: dict) -> bool:
-    if previous["fields"] != current["fields"]:
+    if previous["fields"] != current["fields"] or len(previous["posts"]) != len(
+        current["posts"]
+    ):
         return True
     before = {post["key"]: post for post in previous["posts"]}
     after = {post["key"]: post for post in current["posts"]}
-    return before.keys() != after.keys() or any(
-        (post["visible"] or before[key]["visible"])
-        and post["hash"] != before[key]["hash"]
-        for key, post in after.items()
+    visible = {key for key, post in before.items() if post["visible"]} | {
+        key for key, post in after.items() if post["visible"]
+    }
+    return any(
+        key not in before
+        or key not in after
+        or before[key]["hash"] != after[key]["hash"]
+        for key in visible
     )
 
 

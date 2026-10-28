@@ -944,6 +944,36 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         await self.monitor.poll(full=True)
         self.send.assert_not_awaited()
 
+    async def test_hidden_source_replacement_is_silent_but_visible_changes_notify(self):
+        from astrbot_plugin_aihot.formatter import format_codex_resets
+
+        posts = [
+            {"id": str(i), "url": f"https://source/{i}", "text": f"Source {i}"}
+            for i in range(4)
+        ]
+        self.payload["events"][0]["posts"] = posts
+        await self.monitor.enable("session")
+        before = format_codex_resets(self.payload)
+        posts[3] = {
+            "id": "replacement",
+            "url": "https://source/replacement",
+            "text": "Hidden replacement",
+        }
+        self.assertEqual(format_codex_resets(self.payload), before)
+        await self.monitor.poll(full=True)
+        self.send.assert_not_awaited()
+        posts.pop()
+        await self.monitor.poll(full=True)
+        self.send.assert_awaited_once()
+        posts[0] = {
+            "id": "visible",
+            "url": "https://source/visible",
+            "text": "Visible replacement",
+        }
+        await self.monitor.poll(full=True)
+        self.assertEqual(self.send.await_count, 2)
+        self.assertIn("Visible replacement", self.send.call_args.args[1])
+
     async def test_version_two_fingerprints_gain_source_hashes_without_replay(self):
         from astrbot_plugin_aihot.reset_monitor import RESET_STATE_KV, _fingerprint
 
