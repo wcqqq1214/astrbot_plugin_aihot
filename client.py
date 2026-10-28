@@ -19,6 +19,11 @@ from urllib.parse import quote, unquote, urlsplit
 import httpx
 
 BASE_URL = "https://aihot.news"
+# Identify the integration politely; the API needs no key or actor ID.
+USER_AGENT = (
+    "astrbot_plugin_aihot (+https://github.com/wcqqq1214/astrbot_plugin_aihot) "
+    f"python-httpx/{httpx.__version__}"
+)
 
 # Server-side shared-cache defaults.  A response Cache-Control s-maxage wins
 # over these values for the URL that returned it.
@@ -221,6 +226,7 @@ class AihotClient:
             base_url=BASE_URL,
             timeout=REQUEST_TIMEOUT,
             follow_redirects=True,
+            headers={"User-Agent": USER_AGENT},
         )
         # url -> data, completed timestamp, freshness and stale-if-error data
         self._cache: dict[str, dict[str, Any]] = {}

@@ -143,6 +143,14 @@ class AihotClientBehaviorTests(unittest.IsolatedAsyncioTestCase):
             client.story_id_from_link("https://aihot.news/s/a%20b?ref=hot#top"), "a b"
         )
 
+    async def test_default_http_client_identifies_the_plugin(self) -> None:
+        api = client.AihotClient()
+        try:
+            agent = api._http.headers["user-agent"]
+            self.assertTrue(agent.startswith("astrbot_plugin_aihot (+https://github"))
+        finally:
+            await api.close()
+
     @staticmethod
     def _age_cache(api: client.AihotClient, seconds: float) -> None:
         for entry in api._cache.values():
