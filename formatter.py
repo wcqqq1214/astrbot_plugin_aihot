@@ -25,6 +25,7 @@ CATEGORY_LABELS = {
     "industry": "产业",
     "paper": "论文",
     "tip": "技巧",
+    "opinion": "观点",
 }
 _STATUS_LABELS = {"active": "进行中", "settled": "已完结"}
 

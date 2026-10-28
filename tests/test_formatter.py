@@ -8,6 +8,7 @@ from formatter import (
     format_codex_resets,
     format_dailies_index,
     format_daily,
+    format_items,
     format_latest_codex_reset,
     format_story,
 )
@@ -261,6 +262,17 @@ class FormatterBehaviorTests(unittest.TestCase):
         )
         self.assertIn("report-0", text)
         self.assertIn("另有 2 条省略", text)
+
+    def test_items_label_every_published_category(self) -> None:
+        import client
+
+        for category in client.VALID_CATEGORIES:
+            with self.subTest(category=category):
+                text = format_items(
+                    {"items": [{"title": "t", "category": category}]}, 5
+                )
+                self.assertNotIn(category, text)
+        self.assertIn("观点", format_items({"items": [{"category": "opinion"}]}, 5))
 
 
 if __name__ == "__main__":

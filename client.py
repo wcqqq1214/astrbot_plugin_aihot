@@ -44,7 +44,14 @@ MAX_CACHE_ENTRIES = 512
 VALID_MODES = ("selected", "all")
 VALID_WINDOWS = ("24h", "7d")
 VALID_BY = ("timeline", "published")
-VALID_CATEGORIES = ("ai-models", "ai-products", "industry", "paper", "tip")
+VALID_CATEGORIES = (
+    "ai-models",
+    "ai-products",
+    "industry",
+    "paper",
+    "tip",
+    "opinion",
+)
 # OpenAPI declares publicId as a string with maxLength 128.
 MAX_PUBLIC_ID_CHARS = 128
 
