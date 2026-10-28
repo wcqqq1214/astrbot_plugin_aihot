@@ -8,7 +8,7 @@ import json
 import time
 from datetime import UTC, datetime
 
-from .client import AihotError
+from .client import AihotAPIError, AihotDataError, AihotError
 from .formatter import MAX_RESET_POSTS, codex_reset_view, iter_reset_notifications
 
 RESET_STATE_KV = "aihot_reset_watch"
@@ -133,6 +133,18 @@ def _valid_fingerprints(value) -> bool:
     return isinstance(value, dict) and all(
         isinstance(key, str) and isinstance(fp, str) for key, fp in value.items()
     )
+
+
+def _error_summary(exc: Exception) -> str:
+    """Only fixed, localized messages may be exposed by the status command."""
+
+    if isinstance(exc, AihotDataError):
+        return "AI HOT 返回的数据格式异常，请稍后再试。"
+    if isinstance(exc, AihotAPIError) and exc.status == 429:
+        return "AI HOT 请求过于频繁，将在后续检查中重试。"
+    if isinstance(exc, AihotError):
+        return "AI HOT 查询或通知投递失败，请稍后重试或检查平台连接。"
+    return "检查或通知发送失败，请查看插件日志。"
 
 
 def _parse_state(state) -> dict | None:
@@ -373,7 +385,7 @@ class ResetMonitor:
             try:
                 await self._poll(full)
             except Exception as exc:
-                self.last_error = str(exc)[:200] or type(exc).__name__
+                self.last_error = _error_summary(exc)
                 self.last_error_at = datetime.now(UTC)
                 raise
             self.last_success_at = datetime.now(UTC)

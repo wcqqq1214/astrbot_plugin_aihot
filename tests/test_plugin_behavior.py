@@ -1082,6 +1082,50 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await plugin._client.close()
 
+    async def test_monitor_status_never_exposes_exception_details(self):
+        from types import SimpleNamespace
+
+        from astrbot_plugin_aihot.client import (
+            AihotAPIError,
+            AihotDataError,
+            AihotError,
+        )
+        from astrbot_plugin_aihot.main import AihotPlugin
+
+        plugin = AihotPlugin(SimpleNamespace(), {})
+        plugin._reset_monitor = self.monitor
+        await self.monitor.enable("session")
+        secret = "INTERNAL_DETAIL https://example.invalid/private"
+        failures = [
+            AihotError(secret),
+            AihotDataError(secret),
+            AihotAPIError(429, secret, detail=secret),
+            RuntimeError(secret),
+        ]
+        try:
+            for exc in failures:
+                with self.subTest(error=type(exc).__name__):
+                    self.client.get_codex_resets.side_effect = exc
+                    with self.assertRaises(type(exc)):
+                        await self.monitor.poll(full=True)
+                    text = plugin._resetwatch_status_text("session")
+                    self.assertIn("最近一次检查失败", text)
+                    self.assertNotIn("INTERNAL_DETAIL", text)
+                    self.assertNotIn("https://", text)
+            self.client.get_codex_resets.side_effect = lambda: self.copy(self.payload)
+            self.payload["events"].append(self.event("new"))
+            self.send.side_effect = RuntimeError(secret)
+            with self.assertRaises(RuntimeError):
+                await self.monitor.poll(full=True)
+            self.assertIn(
+                "检查或通知发送失败", plugin._resetwatch_status_text("session")
+            )
+            self.assertNotIn(
+                "INTERNAL_DETAIL", plugin._resetwatch_status_text("session")
+            )
+        finally:
+            await plugin._client.close()
+
 
 if __name__ == "__main__":
     unittest.main()
