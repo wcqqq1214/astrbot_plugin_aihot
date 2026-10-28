@@ -7,6 +7,8 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 ATTR_TEXT = "数据来源：AI HOT（https://aihot.news/）"
+# Attribution without a URL, for platforms that reject unregistered links.
+ATTR_TEXT_NO_LINK = "数据来源：AI HOT（aihot.news）"
 MAX_MESSAGE_CHARS = 12_000
 MAX_ITEMS_PER_REPLY = 30
 MAX_DAILY_SECTIONS = 10
@@ -77,7 +79,10 @@ def _append_links(
     indent: str = "   ",
     primary_keys: tuple[str, ...] = ("aihot",),
     primary_label: str = "详情",
+    show_links: bool = True,
 ) -> None:
+    if not show_links:
+        return
     primary = _link(obj, *primary_keys)
     original = _link(obj, "original")
     if primary:
@@ -86,7 +91,7 @@ def _append_links(
         lines.append(f"{indent}- 原文: {original}")
 
 
-def _append_daily_item(lines: list[str], item: dict) -> None:
+def _append_daily_item(lines: list[str], item: dict, *, show_links: bool) -> None:
     lines.append(f"- {_clip(item.get('title')) or '（无标题）'}")
     meta: list[str] = []
     source = _source_name(item)
@@ -97,21 +102,22 @@ def _append_daily_item(lines: list[str], item: dict) -> None:
         meta.append(f"时间：{_clip(published, 80)}")
     if meta:
         lines.append("   - " + "｜".join(meta))
-    _append_links(lines, item)
+    _append_links(lines, item, show_links=show_links)
 
 
-def _finish(lines: list[str], *, omitted: int = 0) -> str:
+def _finish(lines: list[str], *, omitted: int = 0, show_links: bool = True) -> str:
+    attribution = ATTR_TEXT if show_links else ATTR_TEXT_NO_LINK
     if omitted > 0:
         lines.append(f"…（因消息长度/显示范围限制，另有 {omitted} 条未显示）")
-    lines.append("\n" + ATTR_TEXT)
+    lines.append("\n" + attribution)
     result = "\n".join(lines)
     if len(result) <= MAX_MESSAGE_CHARS:
         return result
-    notice = "\n…（因消息长度限制，部分内容未显示）\n\n" + ATTR_TEXT
+    notice = "\n…（因消息长度限制，部分内容未显示）\n\n" + attribution
     return result[: MAX_MESSAGE_CHARS - len(notice)].rstrip() + notice
 
 
-def format_items(data: dict, show: int) -> str:
+def format_items(data: dict, show: int, *, show_links: bool = True) -> str:
     """Render a v1 ``items`` response without silently dropping entries."""
 
     items = _dicts(data.get("items"))
@@ -138,7 +144,7 @@ def format_items(data: dict, show: int) -> str:
             meta.append(CATEGORY_LABELS.get(category, _clip(category, 100)))
         if meta:
             lines.append("   - " + "｜".join(meta))
-        _append_links(lines, item, primary_label="详情")
+        _append_links(lines, item, primary_label="详情", show_links=show_links)
     omitted = max(0, len(items) - visible)
     if requested < len(items) and requested < MAX_ITEMS_PER_REPLY:
         lines.append(f"…（接口返回 {len(items)} 条，按请求仅显示前 {visible} 条）")
@@ -148,10 +154,10 @@ def format_items(data: dict, show: int) -> str:
             f"…（最多显示 {MAX_ITEMS_PER_REPLY} 条，另有 {len(items) - visible} 条）"
         )
         omitted = 0
-    return _finish(lines, omitted=omitted)
+    return _finish(lines, omitted=omitted, show_links=show_links)
 
 
-def format_hot_topics(data: dict) -> str:
+def format_hot_topics(data: dict, *, show_links: bool = True) -> str:
     """Render the current hot-topic board."""
 
     items = _dicts(data.get("items"))
@@ -170,14 +176,18 @@ def format_hot_topics(data: dict) -> str:
         meta.append(f"信号 {topic.get('signalCount', 0)}")
         lines.append("   - " + "｜".join(meta))
         _append_links(
-            lines, topic, primary_keys=("story", "aihot"), primary_label="事件"
+            lines,
+            topic,
+            primary_keys=("story", "aihot"),
+            primary_label="事件",
+            show_links=show_links,
         )
     if len(items) > visible:
         lines.append(f"…（榜单另有 {len(items) - visible} 条未显示）")
-    return _finish(lines)
+    return _finish(lines, show_links=show_links)
 
 
-def format_daily(data: dict) -> str:
+def format_daily(data: dict, *, show_links: bool = True) -> str:
     """Render a daily report with bounded, explicitly counted sections."""
 
     report = _dict(data.get("report"))
@@ -201,7 +211,7 @@ def format_daily(data: dict) -> str:
         section_items = _dicts(section.get("items"))
         item_visible = min(MAX_DAILY_ITEMS_PER_SECTION, len(section_items))
         for item in section_items[:item_visible]:
-            _append_daily_item(lines, item)
+            _append_daily_item(lines, item, show_links=show_links)
         if len(section_items) > item_visible:
             lines.append(f"…（本节另有 {len(section_items) - item_visible} 条省略）")
 
@@ -211,15 +221,15 @@ def format_daily(data: dict) -> str:
         lines.append("【快讯】")
         flash_visible = min(MAX_DAILY_FLASHES, len(flashes))
         for flash in flashes[:flash_visible]:
-            _append_daily_item(lines, flash)
+            _append_daily_item(lines, flash, show_links=show_links)
         if len(flashes) > flash_visible:
             lines.append(f"…（快讯另有 {len(flashes) - flash_visible} 条省略）")
     lines.append("")
-    _append_links(lines, report, indent="", primary_label="日报")
-    return _finish(lines, omitted=omitted)
+    _append_links(lines, report, indent="", primary_label="日报", show_links=show_links)
+    return _finish(lines, omitted=omitted, show_links=show_links)
 
 
-def format_dailies_index(data: dict) -> str:
+def format_dailies_index(data: dict, *, show_links: bool = True) -> str:
     """Render exactly the API-returned date range, subject to a hard bound."""
 
     entries = _dicts(data.get("items"))
@@ -231,10 +241,10 @@ def format_dailies_index(data: dict) -> str:
         date = _clip(entry.get("date"), 80)
         lead = _clip(entry.get("leadTitle"))
         lines.append(f"· {date} {lead}".rstrip())
-    return _finish(lines, omitted=max(0, len(entries) - visible))
+    return _finish(lines, omitted=max(0, len(entries) - visible), show_links=show_links)
 
 
-def format_story(data: dict) -> str:
+def format_story(data: dict, *, show_links: bool = True) -> str:
     """Render the newest story reports first, matching the API order."""
 
     story = _dict(data.get("story"))
@@ -252,7 +262,7 @@ def format_story(data: dict) -> str:
     lines.append(
         f"· 报道 {story.get('reportCount', 0)} 篇｜来源 {story.get('sourceCount', 0)} 个"
     )
-    _append_links(lines, story, indent="", primary_label="详情")
+    _append_links(lines, story, indent="", primary_label="详情", show_links=show_links)
 
     reports = _dicts(story.get("reports"))
     visible = min(MAX_STORY_REPORTS, len(reports))
@@ -272,12 +282,12 @@ def format_story(data: dict) -> str:
         source = _source_name(report)
         if source:
             lines.append(f"   - 来源：{_clip(source, 200)}")
-        _append_links(lines, report)
+        _append_links(lines, report, show_links=show_links)
     if len(reports) > visible:
         lines.append(
             f"…（时间线仅显示最近 {visible} 条，另有 {len(reports) - visible} 条省略）"
         )
-    return _finish(lines)
+    return _finish(lines, show_links=show_links)
 
 
 def _beijing_time(value: Any) -> str:
@@ -314,13 +324,13 @@ def _reset_event_time(event: dict) -> datetime:
     return datetime.min.replace(tzinfo=UTC)
 
 
-def format_latest_codex_reset(data: dict) -> str:
+def format_latest_codex_reset(data: dict, *, show_links: bool = True) -> str:
     """Show only the latest event; snapshot update order can include old corrections."""
 
     events = _dicts(data.get("events"))
     latest = max(events, key=_reset_event_time) if events else None
     return format_codex_resets(
-        {**data, "events": [latest] if latest else []}, 1
+        {**data, "events": [latest] if latest else []}, 1, show_links=show_links
     ).replace("Codex 重置记录", "Codex 最新重置", 1)
 
 
@@ -430,7 +440,7 @@ def _time_range(part: dict) -> str:
     )
 
 
-def _append_reset_event(lines: list[str], view: dict) -> None:
+def _append_reset_event(lines: list[str], view: dict, *, show_links: bool) -> None:
     label = view["label"] or _RESET_TYPE_LABELS.get(
         view["type"], _RESET_TYPE_LABELS["direct_reset"]
     )
@@ -467,16 +477,20 @@ def _append_reset_event(lines: list[str], view: dict) -> None:
             f"· {post['stage'] or '来源帖'}（{_beijing_time(post['publishedAt'])}）"
         )
         lines.append("  " + post["text"])
-        if post["url"]:
+        if post["url"] and show_links:
             lines.append(f"  原帖：{post['url']}")
     if view["postCount"] > MAX_RESET_POSTS:
         lines.append(f"…（另有 {view['postCount'] - MAX_RESET_POSTS} 条来源帖未显示）")
-    if view["url"]:
+    if view["url"] and show_links:
         lines.append(f"详情：{view['url']}")
 
 
 def format_codex_resets(
-    data: dict, show: int = 5, *, notification: bool = False
+    data: dict,
+    show: int = 5,
+    *,
+    notification: bool = False,
+    show_links: bool = True,
 ) -> str:
     """Render reset events in snapshot order, preserving timing semantics."""
 
@@ -491,6 +505,7 @@ def format_codex_resets(
     if not events:
         lines.append("暂无公开重置记录。")
     for event in events[:visible]:
-        _append_reset_event(lines, codex_reset_view(event))
-    lines.append("\n日历：https://aihot.news/codex-reset")
-    return _finish(lines, omitted=len(events) - visible)
+        _append_reset_event(lines, codex_reset_view(event), show_links=show_links)
+    if show_links:
+        lines.append("\n日历：https://aihot.news/codex-reset")
+    return _finish(lines, omitted=len(events) - visible, show_links=show_links)

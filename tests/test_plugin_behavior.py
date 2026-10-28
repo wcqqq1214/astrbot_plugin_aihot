@@ -279,6 +279,25 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("2000-01-01", text)
         plugin._client.get_daily.assert_not_awaited()
 
+    async def test_show_links_config_and_qq_official_note(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        plugin = self.AihotPlugin(SimpleNamespace(), {"show_links": False})
+        plugin._client.get_hot_topics = AsyncMock(
+            return_value={"items": [{"title": "t", "links": {"story": "https://s/1"}}]}
+        )
+        event = SimpleNamespace(
+            plain_result=lambda text: text, get_platform_name=lambda: "qq_official"
+        )
+        try:
+            self.assertNotIn("https://", await plugin._aihot_hot(event))
+        finally:
+            await plugin._client.close()
+        self.assertIn("频道", plugin._proactive_note(event))
+        event.get_platform_name = lambda: "aiocqhttp"
+        self.assertEqual(plugin._proactive_note(event), "")
+
     async def test_handlers_are_registered_on_plugin_module(self) -> None:
         from astrbot.core.star.star_handler import star_handlers_registry
 

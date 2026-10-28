@@ -58,6 +58,7 @@ class ResetMonitor:
         send,
         logger,
         clock=time.monotonic,
+        show_links=lambda: True,
     ) -> None:
         self.client = client
         self._load_state = load_state
@@ -69,6 +70,7 @@ class ResetMonitor:
         self._lock = asyncio.Lock()
         self._task: asyncio.Task | None = None
         self._clock = clock
+        self._show_links = show_links
         self._last_full_sync: float | None = None
 
     async def restore(self) -> None:
@@ -175,7 +177,10 @@ class ResetMonitor:
                     acknowledged[event["id"]] = fingerprint
                     continue
                 text = format_codex_resets(
-                    {**data, "events": [event]}, 1, notification=True
+                    {**data, "events": [event]},
+                    1,
+                    notification=True,
+                    show_links=self._show_links(),
                 )
                 delivered = await self._send(target, text)
                 if delivered is False:

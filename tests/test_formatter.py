@@ -299,6 +299,39 @@ class FormatterBehaviorTests(unittest.TestCase):
             "来源：OpenAI", format_items({"items": [{"source": "OpenAI"}]}, 5)
         )
 
+    def test_links_can_be_hidden_while_attribution_stays(self) -> None:
+        from formatter import ATTR_TEXT_NO_LINK
+
+        item = {
+            "title": "t",
+            "links": {"aihot": "https://aihot.news/i/1", "original": "https://o/1"},
+        }
+        rendered = [
+            format_items({"items": [item]}, 5, show_links=False),
+            format_hot_topics({"items": [item]}, show_links=False),
+            format_daily(
+                {"report": {"sections": [{"items": [item]}], "links": item["links"]}},
+                show_links=False,
+            ),
+            format_story({"story": {**item, "reports": [item]}}, show_links=False),
+            format_codex_resets(
+                {
+                    "events": [
+                        {
+                            "url": "https://aihot.news/codex-reset",
+                            "posts": [{"text": "p", "url": "https://x.com/1"}],
+                        }
+                    ]
+                },
+                show_links=False,
+            ),
+        ]
+        for text in rendered:
+            with self.subTest(text=text[:20]):
+                self.assertNotIn("https://", text)
+                self.assertTrue(text.endswith(ATTR_TEXT_NO_LINK))
+        self.assertIn("https://o/1", format_items({"items": [item]}, 5))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,5 +25,11 @@
     "description": "实验性每日推送同时附带当前热点榜",
     "type": "bool",
     "default": true
+  },
+  "show_links": {
+    "description": "回复中显示链接",
+    "type": "bool",
+    "default": true,
+    "hint": "关闭后不输出详情、原文和原帖链接，来源标注改为不带链接的域名；适用于会拦截未报备链接的平台（如 QQ 官方机器人）"
   }
 }

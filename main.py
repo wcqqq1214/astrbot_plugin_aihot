@@ -41,6 +41,9 @@ POLL_MINUTES = POLL_SECONDS // 60
 # Upper bound for a chat command waiting on AI HOT.  The shared request keeps
 # honouring Retry-After in the background and fills the cache for later.
 INTERACTIVE_TIMEOUT_SECONDS = 20.0
+# Adapters whose send_by_session only delivers in some scenes (AstrBot skips
+# channel sends without a recently cached message ID).
+PROACTIVE_LIMITED_PLATFORMS = frozenset({"qq_official", "qq_official_webhook"})
 # Daily reports are dated on the Asia/Shanghai calendar and published around
 # 08:00.  A push that fires before publication re-checks for a while before
 # falling back to the newest report.
@@ -107,12 +110,14 @@ class AihotPlugin(Star):
         return await self._run(
             event,
             lambda: self._client.get_items(limit=limit),
-            lambda data: format_items(data, min(limit, show)),
+            self._renderer(format_items, min(limit, show)),
         )
 
     @_aihot_group.command("hot")
     async def _aihot_hot(self, event: AstrMessageEvent):
-        return await self._run(event, self._client.get_hot_topics, format_hot_topics)
+        return await self._run(
+            event, self._client.get_hot_topics, self._renderer(format_hot_topics)
+        )
 
     @_aihot_group.command("daily")
     async def _aihot_daily(self, event: AstrMessageEvent, date: str = ""):
@@ -123,7 +128,7 @@ class AihotPlugin(Star):
                 if date
                 else self._client.get_latest_daily()
             ),
-            format_daily,
+            self._renderer(format_daily),
         )
 
     @_aihot_group.command("dailies")
@@ -131,7 +136,7 @@ class AihotPlugin(Star):
         return await self._run(
             event,
             lambda: self._client.get_dailies(limit=limit),
-            format_dailies_index,
+            self._renderer(format_dailies_index),
         )
 
     @_aihot_group.command("story")
@@ -139,7 +144,7 @@ class AihotPlugin(Star):
         return await self._run(
             event,
             lambda: self._client.get_story(public_id),
-            format_story,
+            self._renderer(format_story),
         )
 
     @_aihot_group.command("search")
@@ -149,7 +154,7 @@ class AihotPlugin(Star):
         def _search_formatter(data: dict) -> str:
             if not (data.get("items") or []):
                 return f"AI HOT：没有找到与“{keyword}”相关的动态。"
-            return format_items(data, show).replace(
+            return format_items(data, show, show_links=self._show_links()).replace(
                 "AI HOT 动态", f"搜索“{keyword}”", 1
             )
 
@@ -179,6 +184,7 @@ class AihotPlugin(Star):
             hh, mm, tz = self._push_schedule()
             return event.plain_result(
                 f"已开启 AI HOT 每日推送，将于每天 {hh:02d}:{mm:02d}（{tz}）推送到本会话。"
+                + self._proactive_note(event)
             )
         if not await self._unschedule_push():
             return event.plain_result("关闭推送失败：定时任务仍保留，未修改配置。")
@@ -193,7 +199,7 @@ class AihotPlugin(Star):
         return await self._run(
             event,
             self._client.get_codex_resets,
-            format_latest_codex_reset,
+            self._renderer(format_latest_codex_reset),
         )
 
     @_aihot_group.command("resetwatch")
@@ -232,7 +238,7 @@ class AihotPlugin(Star):
             return event.plain_result("重置监控设置失败，请查看插件日志后重试。")
         return event.plain_result(
             f"已开启 AI HOT 重置监控，每 {POLL_MINUTES} 分钟检查并通知本会话；"
-            "首次开启不推送历史记录，仅保存一个目标会话。"
+            "首次开启不推送历史记录，仅保存一个目标会话。" + self._proactive_note(event)
         )
 
     def __init__(self, context: Context, config: AstrBotConfig | None = None) -> None:
@@ -281,6 +287,7 @@ class AihotPlugin(Star):
             delete_state=lambda key: self.delete_kv_data(key),
             send=self._send_reset_notification,
             logger=self.logger,
+            show_links=self._show_links,
         )
 
     async def _send_reset_notification(self, target: str, text: str) -> bool:
@@ -416,14 +423,14 @@ class AihotPlugin(Star):
         parts: list[str] = []
         daily, is_today = await self._fetch_push_daily()
         if daily is not None:
-            text = format_daily(daily)
+            text = format_daily(daily, show_links=self._show_links())
             if not is_today:
                 text = "今日日报暂未发布，以下为最近一期。\n\n" + text
             parts.append(text)
         if self.config.get("push_include_hot", True):
             try:
                 hot = await self._client.get_hot_topics()
-                parts.append(format_hot_topics(hot))
+                parts.append(format_hot_topics(hot, show_links=self._show_links()))
             except AihotError as exc:
                 self.logger.warning("AI HOT push: hot topics unavailable: %s", exc)
         if not parts:
@@ -454,6 +461,27 @@ class AihotPlugin(Star):
             self.logger.exception("AI HOT reply rendering failed.")
             return event.plain_result("AI HOT 返回的数据格式异常，暂时无法展示。")
         return event.plain_result(text)
+
+    def _show_links(self) -> bool:
+        return bool(self.config.get("show_links", True))
+
+    def _renderer(self, func, *args):
+        """Bind display options from config to one formatter."""
+
+        return lambda data: func(data, *args, show_links=self._show_links())
+
+    @staticmethod
+    def _proactive_note(event) -> str:
+        """Explain QQ official proactive-message limits when enabling delivery."""
+
+        get_platform = getattr(event, "get_platform_name", None)
+        platform = get_platform() if callable(get_platform) else ""
+        if platform not in PROACTIVE_LIMITED_PLATFORMS:
+            return ""
+        return (
+            "\n提示：QQ 官方平台对主动消息有频次和场景限制；频道场景需要近期有消息互动，"
+            "否则 AstrBot 会跳过发送。"
+        )
 
     async def _save_config(self) -> None:
         save = getattr(self.config, "save_config_async", None)
