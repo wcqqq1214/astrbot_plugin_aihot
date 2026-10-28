@@ -202,6 +202,17 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
             )
             text = await plugin._aihot_items(event, 0)
             self.assertIn("数量需在 1–100 之间", text)
+
+            async def payload():
+                return {"items": "oops"}
+
+            def broken(data):
+                raise KeyError("boom")
+
+            self.assertIn("数据格式异常", await plugin._run(event, payload, broken))
+            self.assertIn(
+                "无法访问", await plugin._run(event, lambda: fail(RuntimeError()), str)
+            )
         finally:
             await plugin._client.close()
 

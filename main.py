@@ -400,7 +400,17 @@ class AihotPlugin(Star):
             return event.plain_result(f"参数有误：{exc}")
         except AihotError as exc:
             return event.plain_result(self._error_text(exc))
-        return event.plain_result(formatter(data))
+        except Exception:
+            # Never surface a traceback to the chat.
+            self.logger.exception("AI HOT request crashed.")
+            return event.plain_result("AI HOT 暂时无法访问，请稍后再试。")
+        try:
+            text = formatter(data)
+        except Exception:
+            # An unexpected payload shape must not break the command.
+            self.logger.exception("AI HOT reply rendering failed.")
+            return event.plain_result("AI HOT 返回的数据格式异常，暂时无法展示。")
+        return event.plain_result(text)
 
     async def _save_config(self) -> None:
         save = getattr(self.config, "save_config_async", None)

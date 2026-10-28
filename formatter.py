@@ -41,12 +41,29 @@ def _clip(text: Any, limit: int | None = MAX_FIELD_CHARS) -> str:
     return flat[:limit].rstrip() + "…"
 
 
+def _dict(value: Any) -> dict:
+    """Treat anything but a JSON object as empty."""
+
+    return value if isinstance(value, dict) else {}
+
+
+def _dicts(value: Any) -> list[dict]:
+    """Keep only object entries of a JSON array; anything else is empty."""
+
+    if not isinstance(value, list):
+        return []
+    return [entry for entry in value if isinstance(entry, dict)]
+
+
 def _source_name(obj: dict | None) -> str:
-    return str(((obj or {}).get("source") or {}).get("name") or "")
+    source = _dict(obj).get("source")
+    if isinstance(source, str):
+        return source
+    return str(_dict(source).get("name") or "")
 
 
 def _link(obj: dict | None, *keys: str) -> str | None:
-    links = (obj or {}).get("links") or {}
+    links = _dict(_dict(obj).get("links"))
     for key in keys:
         if links.get(key):
             return _clip(links[key], MAX_LINK_CHARS)
@@ -97,7 +114,7 @@ def _finish(lines: list[str], *, omitted: int = 0) -> str:
 def format_items(data: dict, show: int) -> str:
     """Render a v1 ``items`` response without silently dropping entries."""
 
-    items = data.get("items") or []
+    items = _dicts(data.get("items"))
     if not items:
         return "AI HOT：当前没有符合条件的动态。"
     try:
@@ -137,7 +154,7 @@ def format_items(data: dict, show: int) -> str:
 def format_hot_topics(data: dict) -> str:
     """Render the current hot-topic board."""
 
-    items = data.get("items") or []
+    items = _dicts(data.get("items"))
     if not items:
         return "AI HOT：当前没有热点话题。"
     visible = min(10, len(items))
@@ -163,11 +180,11 @@ def format_hot_topics(data: dict) -> str:
 def format_daily(data: dict) -> str:
     """Render a daily report with bounded, explicitly counted sections."""
 
-    report = data.get("report") or {}
+    report = _dict(data.get("report"))
     if not report:
         return "AI HOT：暂无可用的日报。"
     lines = [f"AI HOT 日报 {report.get('date', '')}".rstrip()]
-    lead = report.get("lead") or {}
+    lead = _dict(report.get("lead"))
     title = _clip(lead.get("title"))
     paragraph = _clip(lead.get("leadParagraph"))
     if title:
@@ -175,20 +192,20 @@ def format_daily(data: dict) -> str:
     if paragraph:
         lines.append(paragraph)
 
-    sections = report.get("sections") or []
+    sections = _dicts(report.get("sections"))
     section_visible = min(MAX_DAILY_SECTIONS, len(sections))
     omitted = max(0, len(sections) - section_visible)
     for section in sections[:section_visible]:
         lines.append("")
         lines.append(f"【{_clip(section.get('label'), 100) or '要闻'}】")
-        section_items = section.get("items") or []
+        section_items = _dicts(section.get("items"))
         item_visible = min(MAX_DAILY_ITEMS_PER_SECTION, len(section_items))
         for item in section_items[:item_visible]:
             _append_daily_item(lines, item)
         if len(section_items) > item_visible:
             lines.append(f"…（本节另有 {len(section_items) - item_visible} 条省略）")
 
-    flashes = report.get("flashes") or []
+    flashes = _dicts(report.get("flashes"))
     if flashes:
         lines.append("")
         lines.append("【快讯】")
@@ -205,7 +222,7 @@ def format_daily(data: dict) -> str:
 def format_dailies_index(data: dict) -> str:
     """Render exactly the API-returned date range, subject to a hard bound."""
 
-    entries = data.get("items") or []
+    entries = _dicts(data.get("items"))
     if not entries:
         return "AI HOT：暂无日报索引。"
     visible = min(MAX_DAILIES_INDEX_ENTRIES, len(entries))
@@ -220,7 +237,7 @@ def format_dailies_index(data: dict) -> str:
 def format_story(data: dict) -> str:
     """Render the newest story reports first, matching the API order."""
 
-    story = data.get("story") or {}
+    story = _dict(data.get("story"))
     if not story:
         return "AI HOT：未找到该事件。"
     title = _clip(story.get("title")) or "（无标题）"
@@ -237,7 +254,7 @@ def format_story(data: dict) -> str:
     )
     _append_links(lines, story, indent="", primary_label="详情")
 
-    reports = story.get("reports") or []
+    reports = _dicts(story.get("reports"))
     visible = min(MAX_STORY_REPORTS, len(reports))
     if reports:
         lines.append("")
@@ -300,7 +317,7 @@ def _reset_event_time(event: dict) -> datetime:
 def format_latest_codex_reset(data: dict) -> str:
     """Show only the latest event; snapshot update order can include old corrections."""
 
-    events = data.get("events") or []
+    events = _dicts(data.get("events"))
     latest = max(events, key=_reset_event_time) if events else None
     return format_codex_resets(
         {**data, "events": [latest] if latest else []}, 1

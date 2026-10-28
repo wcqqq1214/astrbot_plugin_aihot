@@ -8,6 +8,7 @@ from formatter import (
     format_codex_resets,
     format_dailies_index,
     format_daily,
+    format_hot_topics,
     format_items,
     format_latest_codex_reset,
     format_story,
@@ -273,6 +274,30 @@ class FormatterBehaviorTests(unittest.TestCase):
                 )
                 self.assertNotIn(category, text)
         self.assertIn("观点", format_items({"items": [{"category": "opinion"}]}, 5))
+
+    def test_malformed_payload_shapes_render_without_crashing(self) -> None:
+        junk_values = [None, "text", 3, ["x", None], {"unexpected": True}]
+        for junk in junk_values:
+            with self.subTest(junk=junk):
+                item = {"title": "t", "source": junk, "links": junk}
+                format_items({"items": [item, junk]}, 5)
+                format_hot_topics({"items": [item, junk]})
+                format_daily(
+                    {
+                        "report": {
+                            "lead": junk,
+                            "sections": [{"items": junk}, junk],
+                            "flashes": junk,
+                        }
+                    }
+                )
+                format_daily({"report": junk})
+                format_dailies_index({"items": junk})
+                format_story({"story": {"reports": [item, junk]}})
+                format_story({"story": junk})
+        self.assertIn(
+            "来源：OpenAI", format_items({"items": [{"source": "OpenAI"}]}, 5)
+        )
 
 
 if __name__ == "__main__":
