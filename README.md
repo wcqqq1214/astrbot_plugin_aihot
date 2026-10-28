@@ -46,10 +46,12 @@
 | `/aihot resetwatch on` | 管理员开启本会话重置监控，首次不推送历史 |
 | `/aihot resetwatch off` | 管理员关闭重置监控并清除订阅与去重状态 |
 | `/aihot resetwatch status` | 管理员查看重置监控状态 |
-| `/aihot push on` | 管理员开启实验性每日推送 |
-| `/aihot push off` | 管理员关闭实验性每日推送 |
+| `/aihot push on` | 管理员为本会话开启实验性每日推送，可在多个会话分别开启 |
+| `/aihot push off` | 管理员关闭本会话的每日推送 |
+| `/aihot push status` | 管理员查看推送会话数与本会话是否订阅 |
+| `/aihot push clear` | 管理员清空所有推送会话并停止定时任务 |
 
-推送首次必须从目标会话执行 `push on`。插件只保存一个目标会话，后一次 `push on` 会覆盖前一次；`push_enable=true` 但没有目标时会告警并自动回滚为 `false`。推送时先确认当天（北京时间）日报已发布：未发布则每 5 分钟重查一次，最多等待 30 分钟，仍未发布时推送最近一期并注明。推送依赖适配器支持主动发送，机器人重启或适配器不支持主动发送时可能无法投递，其他查询指令不受影响。
+推送必须从目标会话执行 `push on`，可在多个会话分别开启，所有会话共用一个定时任务；最后一个会话 `push off` 或执行 `push clear` 时停止任务。从 1.0.x 升级时，旧版保存的单个目标会自动迁移。`push_enable=true` 但没有目标时会告警并自动回滚为 `false`。推送时先确认当天（北京时间）日报已发布：未发布则每 5 分钟重查一次，最多等待 30 分钟，仍未发布时推送最近一期并注明。推送依赖适配器支持主动发送，机器人重启或适配器不支持主动发送时可能无法投递，其他查询指令不受影响。
 
 ## Codex 重置监控
 
@@ -101,7 +103,7 @@ git clone https://github.com/wcqqq1214/astrbot_plugin_aihot
 ## 数据流与隐私
 
 - 查询词 `q` 会发送到 `https://aihot.news/api/v1/items`；仅发送本次命令所需参数。
-- `push on` 保存当前会话的 `unified_msg_origin`，用于之后主动投递；只保留一个目标，`push off` 会删除它。
+- `push on` 保存当前会话的 `unified_msg_origin`，用于之后主动投递；`push off` 删除本会话，`push clear` 删除全部。
 - `resetwatch on` 通过 AstrBot 插件 KV 存储在 `data` 下保存目标会话和当前快照的事件 ID/内容哈希；不持久化原帖或完整 API 响应。`resetwatch off` 删除这些状态。
 - HTTP 响应和 ETag 只保存在插件进程内的有界内存缓存；不会上传聊天历史。
 - 插件不要求、不保存 AI HOT API Key，也不会把聊天内容作为搜索词以外的数据上传。

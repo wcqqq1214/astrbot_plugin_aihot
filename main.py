@@ -9,7 +9,6 @@ running AstrBot process.
 from __future__ import annotations
 
 import asyncio
-import functools
 import inspect
 import math
 from datetime import datetime
@@ -43,7 +42,9 @@ from .formatter import (
 from .reset_monitor import POLL_SECONDS, ResetMonitor
 
 PUSH_JOB_ID = "aihot_daily_push"
-PUSH_TARGET_KV = "aihot_push_target"
+PUSH_TARGETS_KV = "aihot_push_targets"
+# Single-target key used by releases up to 1.0.3; migrated on start-up.
+LEGACY_PUSH_TARGET_KV = "aihot_push_target"
 DEFAULT_PUSH_TIME = "08:00"
 DEFAULT_PUSH_TZ = "Asia/Shanghai"
 POLL_MINUTES = POLL_SECONDS // 60
@@ -92,9 +93,8 @@ def _help_text() -> str:
         "· /aihot search <关键词> 关键词搜索\n"
         "· /aihot reset 最新 Codex 重置/发卡状态\n"
         "· /aihot resetwatch on/off/status 重置监控（管理员）\n"
-        "· /aihot push on 开启实验性每日推送（管理员）\n"
-        "· /aihot push off 关闭实验性每日推送（管理员）\n"
-        "\n推送首次必须在目标会话执行 push on；当前仅保存一个目标，后一次开启会覆盖前一次。"
+        "· /aihot push on/off/status/clear 实验性每日推送（管理员）\n"
+        "\n推送需在目标会话执行 push on，可为多个会话分别开启；clear 清空全部。"
         f"\n重置监控每 {POLL_MINUTES} 分钟检查，首次开启不推送历史；独立保存一个目标会话。"
         "\n" + ATTR_TEXT
     )
@@ -245,33 +245,85 @@ class AihotPlugin(Star):
 
     @_aihot_group.command("push")
     @filter.permission_type(PermissionType.ADMIN)
-    async def _aihot_push(self, event: AstrMessageEvent, action: str = ""):
-        if action not in ("on", "off"):
-            return event.plain_result(
-                "用法：/aihot push on 开启实验性每日推送；/aihot push off 关闭。"
-            )
+    async def _aihot_push(self, event: AstrMessageEvent, action: str = "status"):
+        target = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        if action == "status":
+            return event.plain_result(self._push_status_text(target))
         if action == "on":
-            target = str(getattr(event, "unified_msg_origin", "") or "").strip()
-            if not target:
-                return event.plain_result("开启推送失败：当前会话没有可保存的目标。")
-            if not await self._schedule_push(target):
-                return event.plain_result("开启推送失败：无法访问定时调度器。")
-            self._push_target = target
-            await self.put_kv_data(PUSH_TARGET_KV, target)
+            return event.plain_result(await self._push_on(event, target))
+        if action == "off":
+            return event.plain_result(await self._push_off(target))
+        if action == "clear":
+            return event.plain_result(await self._push_clear())
+        return event.plain_result(
+            "用法：/aihot push on 为本会话开启每日推送；off 关闭本会话；"
+            "status 查看状态；clear 清空所有推送会话。"
+        )
+
+    def _push_status_text(self, target: str) -> str:
+        if not self._push_targets:
+            return "AI HOT 每日推送：未开启。"
+        hh, mm, tz = self._push_schedule()
+        here = "已订阅" if target in self._push_targets else "未订阅"
+        return (
+            f"AI HOT 每日推送：已开启，共 {len(self._push_targets)} 个会话，"
+            f"本会话{here}；每天 {hh:02d}:{mm:02d}（{tz}）推送。"
+        )
+
+    async def _push_on(self, event: AstrMessageEvent, target: str) -> str:
+        if not target:
+            return "开启推送失败：当前会话没有可保存的目标。"
+        if self._push_job_id is None and not await self._schedule_push():
+            return "开启推送失败：无法访问定时调度器。"
+        if target not in self._push_targets:
+            self._push_targets = [*self._push_targets, target]
+            await self.put_kv_data(PUSH_TARGETS_KV, self._push_targets)
+        if not self.config.get("push_enable", False):
             self.config["push_enable"] = True
             await self._save_config()
-            hh, mm, tz = self._push_schedule()
-            return event.plain_result(
-                f"已开启 AI HOT 每日推送，将于每天 {hh:02d}:{mm:02d}（{tz}）推送到本会话。"
-                + self._proactive_note(event)
-            )
+        hh, mm, tz = self._push_schedule()
+        return (
+            f"已为本会话开启 AI HOT 每日推送，每天 {hh:02d}:{mm:02d}（{tz}）推送；"
+            f"当前共 {len(self._push_targets)} 个推送会话。"
+            + self._proactive_note(event)
+        )
+
+    async def _push_off(self, target: str) -> str:
+        if target not in self._push_targets:
+            return "本会话未开启 AI HOT 每日推送。"
+        remaining = [t for t in self._push_targets if t != target]
+        if not remaining:
+            return await self._push_clear()
+        self._push_targets = remaining
+        await self.put_kv_data(PUSH_TARGETS_KV, remaining)
+        return f"已关闭本会话的 AI HOT 每日推送，仍有 {len(remaining)} 个会话在推送。"
+
+    async def _push_clear(self) -> str:
         if not await self._unschedule_push():
-            return event.plain_result("关闭推送失败：定时任务仍保留，未修改配置。")
-        self._push_target = None
-        await self.delete_kv_data(PUSH_TARGET_KV)
+            return "关闭推送失败：定时任务仍保留，未修改配置。"
+        self._push_targets = []
+        await self.delete_kv_data(PUSH_TARGETS_KV)
         self.config["push_enable"] = False
         await self._save_config()
-        return event.plain_result("已关闭 AI HOT 每日推送。")
+        return "已关闭 AI HOT 每日推送。"
+
+    async def _load_push_targets(self) -> list[str]:
+        """Load push targets, migrating the single-target key of 1.0.x."""
+
+        stored = await self.get_kv_data(PUSH_TARGETS_KV, None)
+        if stored is None:
+            legacy = await self.get_kv_data(LEGACY_PUSH_TARGET_KV, None)
+            if isinstance(legacy, str) and legacy.strip():
+                stored = [legacy.strip()]
+                await self.put_kv_data(PUSH_TARGETS_KV, stored)
+                await self.delete_kv_data(LEGACY_PUSH_TARGET_KV)
+        if not isinstance(stored, list):
+            return []
+        targets: list[str] = []
+        for target in stored:
+            if isinstance(target, str) and target.strip() and target not in targets:
+                targets.append(target)
+        return targets
 
     @_aihot_group.command("reset")
     async def _aihot_reset(self, event: AstrMessageEvent):
@@ -361,7 +413,7 @@ class AihotPlugin(Star):
         self.config = config if config is not None else AstrBotConfig()
         self._client = AihotClient(logger=self.logger)
         self._reset_monitor = self._make_reset_monitor()
-        self._push_target: str | None = None
+        self._push_targets: list[str] = []
         self._push_job_id: str | None = None
         self._sleep = asyncio.sleep
 
@@ -373,17 +425,17 @@ class AihotPlugin(Star):
         self._client = AihotClient(logger=self.logger)
         self._reset_monitor = self._make_reset_monitor()
         await self._reset_monitor.restore()
-        self._push_target = await self.get_kv_data(PUSH_TARGET_KV, None)
+        self._push_targets = await self._load_push_targets()
         if not self.config.get("push_enable", False):
             return
-        if not self._push_target:
+        if not self._push_targets:
             self.logger.warning(
                 "AI HOT push_enable is true but no target session is stored; disabling push."
             )
             self.config["push_enable"] = False
             await self._save_config()
             return
-        if not await self._schedule_push(self._push_target):
+        if not await self._schedule_push():
             self.logger.warning("AI HOT push could not be restored; disabling push.")
             self.config["push_enable"] = False
             await self._save_config()
@@ -410,11 +462,13 @@ class AihotPlugin(Star):
 
     # ----------------------------------------------------------------- push
 
-    async def _schedule_push(self, target: str) -> bool:
-        """Schedule one target through CronJobManager's public API."""
+    async def _schedule_push(self) -> bool:
+        """Schedule the daily job through CronJobManager's public API.
 
-        if not target:
-            return False
+        One job delivers to every stored target, so adding or removing a
+        target never needs rescheduling.
+        """
+
         hh, mm, tz = self._push_schedule()
         cron = getattr(self.context, "cron_manager", None)
         add_basic_job = getattr(cron, "add_basic_job", None)
@@ -426,7 +480,7 @@ class AihotPlugin(Star):
             job_result = add_basic_job(
                 name=PUSH_JOB_ID,
                 cron_expression=f"{mm} {hh} * * *",
-                handler=functools.partial(self._run_push, target),
+                handler=self._run_push,
                 description="AI HOT experimental daily push",
                 timezone=tz,
                 persistent=False,
@@ -456,9 +510,7 @@ class AihotPlugin(Star):
                 return False
 
         self._push_job_id = new_job_id
-        self.logger.info(
-            "AI HOT scheduled daily push to %s at %02d:%02d (%s).", target, hh, mm, tz
-        )
+        self.logger.info("AI HOT scheduled daily push at %02d:%02d (%s).", hh, mm, tz)
         return True
 
     async def _rollback_new_job(self, cron, job_id: str) -> None:
@@ -490,20 +542,25 @@ class AihotPlugin(Star):
         self._push_job_id = None
         return True
 
-    async def _run_push(self, target: str) -> None:
+    async def _run_push(self) -> None:
+        if not self._push_targets:
+            self.logger.warning("AI HOT push: no target session, skipped.")
+            return
         chain = await self._build_push_message()
         if chain is None:
             self.logger.warning("AI HOT push: nothing to send, skipped.")
             return
-        try:
-            delivered = await self.context.send_message(target, chain)
-        except Exception as exc:  # noqa: BLE001 - never break scheduler loop
-            self.logger.error("AI HOT push to %s failed: %s", target, exc)
-            return
-        if delivered is False:
-            self.logger.warning(
-                "AI HOT push: no running platform matches target %s.", target
-            )
+        # Snapshot targets: a command may edit the list while delivering.
+        for target in list(self._push_targets):
+            try:
+                delivered = await self.context.send_message(target, chain)
+            except Exception as exc:  # noqa: BLE001 - never break scheduler loop
+                self.logger.error("AI HOT push to %s failed: %s", target, exc)
+                continue
+            if delivered is False:
+                self.logger.warning(
+                    "AI HOT push: no running platform matches target %s.", target
+                )
 
     async def _fetch_push_daily(self) -> tuple[dict | None, bool]:
         """Return today's report, or the newest one once retries run out.

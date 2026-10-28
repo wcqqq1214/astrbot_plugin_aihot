@@ -29,124 +29,91 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(plugin.config["push_enable"])
         self.assertEqual(plugin.config.saves, 1)
 
-    async def test_push_schedule_uses_public_cron_api_and_one_target(self) -> None:
-        class Job:
-            def __init__(self, job_id):
-                self.job_id = job_id
+    def _push_plugin(self, cron=None, config=None):
+        from types import SimpleNamespace
 
-        class Cron:
-            def __init__(self):
-                self.added = []
-                self.deleted = []
+        plugin = self.AihotPlugin(SimpleNamespace(cron_manager=cron), config or {})
+        plugin.kv = {}
 
-            async def add_basic_job(self, **kwargs):
-                self.added.append(kwargs)
-                return Job(f"job-{len(self.added)}")
+        async def put(key, value):
+            plugin.kv[key] = value
 
-            async def delete_job(self, job_id):
-                self.deleted.append(job_id)
+        async def get(key, default=None):
+            return plugin.kv.get(key, default)
 
-        class Context:
-            def __init__(self):
-                self.cron_manager = Cron()
+        async def delete(key):
+            plugin.kv.pop(key, None)
 
-        class Event:
-            def __init__(self, target):
-                self.unified_msg_origin = target
+        plugin.put_kv_data, plugin.get_kv_data, plugin.delete_kv_data = put, get, delete
+        return plugin
 
-            def plain_result(self, text):
-                return text
+    async def test_push_targets_share_one_job_and_off_is_per_session(self) -> None:
+        from astrbot_plugin_aihot.main import PUSH_TARGETS_KV
 
-        plugin = self.AihotPlugin(Context(), {})
+        cron = _FakeCron()
+        plugin = self._push_plugin(cron)
+        try:
+            self.assertIn("已为本会话开启", await plugin._aihot_push(_Event("a"), "on"))
+            self.assertIn("共 2 个", await plugin._aihot_push(_Event("b"), "on"))
+            await plugin._aihot_push(_Event("a"), "on")
+            self.assertEqual(len(cron.added), 1)
+            self.assertEqual(cron.added[0]["timezone"], "Asia/Shanghai")
+            self.assertEqual(plugin.kv[PUSH_TARGETS_KV], ["a", "b"])
+            self.assertTrue(plugin.config["push_enable"])
 
-        saved_targets = []
+            text = await plugin._aihot_push(_Event("a"), "off")
+            self.assertIn("仍有 1 个", text)
+            self.assertEqual(cron.deleted, [])
+            status = await plugin._aihot_push(_Event("b"), "status")
+            self.assertIn("共 1 个会话，本会话已订阅", status)
+            self.assertIn("未开启", await plugin._aihot_push(_Event("a"), "off"))
 
-        async def save_target(key, value):
-            saved_targets.append(value)
+            self.assertIn("已关闭", await plugin._aihot_push(_Event("b"), "off"))
+            self.assertEqual(cron.deleted, ["job-1"])
+            self.assertNotIn(PUSH_TARGETS_KV, plugin.kv)
+            self.assertFalse(plugin.config["push_enable"])
+            self.assertIn("未开启", await plugin._aihot_push(_Event("b"), "status"))
+        finally:
+            await plugin._client.close()
 
-        plugin.put_kv_data = save_target
-        first_result = await plugin._aihot_push(Event("first"), "on")
-        second_result = await plugin._aihot_push(Event("second"), "on")
-        self.assertIn("已开启", first_result)
-        self.assertIn("已开启", second_result)
-        self.assertEqual(saved_targets, ["first", "second"])
-        self.assertEqual(len(plugin.context.cron_manager.added), 2)
-        self.assertEqual(
-            plugin.context.cron_manager.added[-1]["timezone"], "Asia/Shanghai"
-        )
-        self.assertEqual(plugin.context.cron_manager.deleted, ["job-1"])
+    async def test_push_on_without_scheduler_saves_nothing(self) -> None:
+        plugin = self._push_plugin(cron=None)
+        try:
+            self.assertIn("失败", await plugin._aihot_push(_Event("a"), "on"))
+            self.assertEqual(plugin.kv, {})
+            self.assertEqual(plugin._push_targets, [])
+        finally:
+            await plugin._client.close()
 
-    async def test_replacing_target_rolls_back_when_old_job_delete_fails(self) -> None:
-        class Job:
-            def __init__(self, job_id):
-                self.job_id = job_id
+    async def test_push_clear_keeps_state_when_job_delete_fails(self) -> None:
+        cron = _FakeCron(fail_delete=True)
+        plugin = self._push_plugin(cron)
+        try:
+            await plugin._aihot_push(_Event("a"), "on")
+            self.assertIn("失败", await plugin._aihot_push(_Event("a"), "clear"))
+            self.assertTrue(plugin.config.get("push_enable"))
+            self.assertEqual(plugin._push_targets, ["a"])
+        finally:
+            await plugin._client.close()
 
-        class Cron:
-            def __init__(self):
-                self.added = []
-                self.deleted = []
+    async def test_legacy_single_target_is_migrated_and_restored(self) -> None:
+        from astrbot_plugin_aihot.main import LEGACY_PUSH_TARGET_KV, PUSH_TARGETS_KV
 
-            async def add_basic_job(self, **kwargs):
-                self.added.append(kwargs)
-                return Job(f"job-{len(self.added)}")
+        class Config(dict):
+            async def save_config_async(self):
+                return None
 
-            async def delete_job(self, job_id):
-                self.deleted.append(job_id)
-                if job_id == "job-1":
-                    raise RuntimeError("old job cannot be deleted")
-
-        class Context:
-            def __init__(self):
-                self.cron_manager = Cron()
-
-        class Event:
-            def __init__(self, target):
-                self.unified_msg_origin = target
-
-            def plain_result(self, text):
-                return text
-
-        plugin = self.AihotPlugin(Context(), {})
-        saved_targets = []
-        plugin.put_kv_data = lambda key, value: _record(saved_targets, value)
-        await plugin._aihot_push(Event("first"), "on")
-        result = await plugin._aihot_push(Event("second"), "on")
-        self.assertIn("失败", result)
-        self.assertEqual(saved_targets, ["first"])
-        self.assertEqual(plugin.context.cron_manager.deleted, ["job-1", "job-2"])
-
-    async def test_push_off_keeps_state_when_job_delete_fails(self) -> None:
-        class Job:
-            job_id = "job-1"
-
-        class Cron:
-            async def add_basic_job(self, **kwargs):
-                return Job()
-
-            async def delete_job(self, job_id):
-                raise RuntimeError("cannot delete")
-
-        class Context:
-            def __init__(self):
-                self.cron_manager = Cron()
-
-        class Event:
-            unified_msg_origin = "target"
-
-            def plain_result(self, text):
-                return text
-
-        plugin = self.AihotPlugin(Context(), {})
-        saved = []
-        deleted = []
-        plugin.put_kv_data = lambda key, value: _record(saved, value)
-        plugin.delete_kv_data = lambda key: _record(deleted, key)
-        await plugin._aihot_push(Event(), "on")
-        result = await plugin._aihot_push(Event(), "off")
-        self.assertIn("失败", result)
-        self.assertTrue(plugin.config.get("push_enable"))
-        self.assertEqual(saved, ["target"])
-        self.assertEqual(deleted, [])
+        cron = _FakeCron()
+        plugin = self._push_plugin(cron, Config(push_enable=True))
+        plugin.kv[LEGACY_PUSH_TARGET_KV] = "legacy"
+        try:
+            await plugin.initialize()
+            self.assertEqual(plugin._push_targets, ["legacy"])
+            self.assertEqual(plugin.kv, {PUSH_TARGETS_KV: ["legacy"]})
+            self.assertEqual(len(cron.added), 1)
+            self.assertTrue(plugin.config["push_enable"])
+        finally:
+            await plugin.terminate()
 
     async def test_slow_upstream_reply_is_bounded_with_backoff_hint(self) -> None:
         import asyncio
@@ -250,7 +217,8 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
             warning=lambda *args: warnings.append(args),
             error=lambda *args: None,
         )
-        await plugin._run_push("target")
+        plugin._push_targets = ["target"]
+        await plugin._run_push()
         self.assertEqual(len(sleeps), 2)
         plugin._client.get_daily.assert_awaited_once_with(today)
         plugin._client.get_latest_daily.assert_not_awaited()
@@ -411,6 +379,39 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
             }
             <= names
         )
+
+
+class _FakeJob:
+    def __init__(self, job_id):
+        self.job_id = job_id
+
+
+class _FakeCron:
+    def __init__(self, fail_delete=False):
+        self.added = []
+        self.deleted = []
+        self.fail_delete = fail_delete
+
+    async def add_basic_job(self, **kwargs):
+        self.added.append(kwargs)
+        return _FakeJob(f"job-{len(self.added)}")
+
+    async def delete_job(self, job_id):
+        if self.fail_delete:
+            raise RuntimeError("cannot delete")
+        self.deleted.append(job_id)
+
+
+class _Event:
+    def __init__(self, target, platform="aiocqhttp"):
+        self.unified_msg_origin = target
+        self._platform = platform
+
+    def get_platform_name(self):
+        return self._platform
+
+    def plain_result(self, text):
+        return text
 
 
 async def _raise_api_error():
