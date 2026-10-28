@@ -319,6 +319,33 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await plugin._client.close()
 
+    async def test_story_accepts_hot_rank_link_or_public_id(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        plugin = self.AihotPlugin(SimpleNamespace(), {})
+        plugin._client.get_hot_topics = AsyncMock(
+            return_value={
+                "items": [
+                    {"rank": 1, "links": {"story": "https://aihot.news/story/s-1"}},
+                    {"rank": 2, "links": {}},
+                ]
+            }
+        )
+        plugin._client.get_story = AsyncMock(return_value={"story": {"title": "S"}})
+        event = SimpleNamespace(plain_result=lambda text: text)
+        try:
+            await plugin._aihot_story(event, "1")
+            plugin._client.get_story.assert_awaited_with("s-1")
+            await plugin._aihot_story(event, "https://aihot.news/story/s-9")
+            plugin._client.get_story.assert_awaited_with("s-9")
+            await plugin._aihot_story(event, "abcdef")
+            plugin._client.get_story.assert_awaited_with("abcdef")
+            self.assertIn("暂无事件详情", await plugin._aihot_story(event, "2"))
+            self.assertIn("没有第 3 名", await plugin._aihot_story(event, "3"))
+        finally:
+            await plugin._client.close()
+
     async def test_handlers_are_registered_on_plugin_module(self) -> None:
         from astrbot.core.star.star_handler import star_handlers_registry
 

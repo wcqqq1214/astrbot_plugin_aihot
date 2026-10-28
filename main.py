@@ -21,7 +21,13 @@ from astrbot.api.event.filter import CustomFilter, PermissionType
 from astrbot.api.star import Context, Star
 from astrbot.core.star.filter.command import GreedyStr
 
-from .client import AihotAPIError, AihotClient, AihotDataError, AihotError
+from .client import (
+    AihotAPIError,
+    AihotClient,
+    AihotDataError,
+    AihotError,
+    story_id_from_link,
+)
 from .formatter import (
     ATTR_TEXT,
     MAX_ITEMS_PER_REPLY,
@@ -44,6 +50,8 @@ POLL_MINUTES = POLL_SECONDS // 60
 # Upper bound for a chat command waiting on AI HOT.  The shared request keeps
 # honouring Retry-After in the background and fills the cache for later.
 INTERACTIVE_TIMEOUT_SECONDS = 20.0
+# The hot-topic board is a Top 10; small numbers in /aihot story are ranks.
+HOT_BOARD_SIZE = 10
 # Adapters whose send_by_session only delivers in some scenes (AstrBot skips
 # channel sends without a recently cached message ID).
 PROACTIVE_LIMITED_PLATFORMS = frozenset({"qq_official", "qq_official_webhook"})
@@ -80,7 +88,7 @@ def _help_text() -> str:
         "· /aihot weeklies [数量] 周报索引\n"
         "· /aihot monthly [YYYY-MM] 月报\n"
         "· /aihot monthlies [数量] 月报索引\n"
-        "· /aihot story <publicId> 事件详情\n"
+        "· /aihot story <名次|publicId|链接> 事件详情\n"
         "· /aihot search <关键词> 关键词搜索\n"
         "· /aihot reset 最新 Codex 重置/发卡状态\n"
         "· /aihot resetwatch on/off/status 重置监控（管理员）\n"
@@ -192,11 +200,31 @@ class AihotPlugin(Star):
 
     @_aihot_group.command("story")
     async def _aihot_story(self, event: AstrMessageEvent, public_id: GreedyStr):
-        return await self._run(
-            event,
-            lambda: self._client.get_story(public_id),
-            self._renderer(format_story),
-        )
+        async def fetch():
+            return await self._client.get_story(await self._resolve_story_id(public_id))
+
+        return await self._run(event, fetch, self._renderer(format_story))
+
+    async def _resolve_story_id(self, arg: str) -> str:
+        """Accept a publicId, a hot-board rank (1-10) or a story page link."""
+
+        arg = str(arg or "").strip()
+        if arg.isdigit() and 1 <= int(arg) <= HOT_BOARD_SIZE:
+            rank = int(arg)
+            hot = await self._client.get_hot_topics()
+            items = hot.get("items")
+            for topic in items if isinstance(items, list) else []:
+                if not isinstance(topic, dict) or topic.get("rank") != rank:
+                    continue
+                links = topic.get("links")
+                link = links.get("story") if isinstance(links, dict) else None
+                if not link:
+                    raise ValueError(f"热点榜第 {rank} 名暂无事件详情")
+                return story_id_from_link(str(link))
+            raise ValueError(f"热点榜当前没有第 {rank} 名")
+        if arg.startswith(("http://", "https://")):
+            return story_id_from_link(arg)
+        return arg
 
     @_aihot_group.command("search")
     async def _aihot_search(self, event: AstrMessageEvent, keyword: GreedyStr):
@@ -519,9 +547,7 @@ class AihotPlugin(Star):
     def _renderer(self, func, *args, **kwargs):
         """Bind display options from config to one formatter."""
 
-        return lambda data: func(
-            data, *args, **kwargs, show_links=self._show_links()
-        )
+        return lambda data: func(data, *args, **kwargs, show_links=self._show_links())
 
     @staticmethod
     def _proactive_note(event) -> str:

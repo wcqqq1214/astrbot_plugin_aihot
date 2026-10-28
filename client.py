@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
@@ -160,6 +160,17 @@ def _cache_control_seconds(header: str | None, pattern: re.Pattern[str]) -> int 
     if not match:
         return None
     return int(match.group(1))
+
+
+def story_id_from_link(link: str) -> str:
+    """Extract a story publicId from an AI HOT story HTML link.
+
+    The hot-topic API returns ``links.story`` as a page URL; its final path
+    segment is the publicId.  The page itself must never be requested.
+    """
+
+    path = urlsplit(link.strip()).path.rstrip("/")
+    return unquote(path.rsplit("/", 1)[-1])
 
 
 def _validate_reset_snapshot(data: dict) -> dict:

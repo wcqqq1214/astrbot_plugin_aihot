@@ -210,6 +210,8 @@ def format_hot_topics(data: dict, *, show_links: bool = True) -> str:
         )
     if len(items) > visible:
         lines.append(f"…（榜单另有 {len(items) - visible} 条未显示）")
+    if any(_link(topic, "story") for topic in items[:visible]):
+        lines.append("\n发送 /aihot story <名次> 查看事件详情")
     return _finish(lines, show_links=show_links)
 
 

@@ -135,6 +135,14 @@ class AihotClientBehaviorTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    def test_story_id_is_the_last_segment_of_a_story_link(self) -> None:
+        self.assertEqual(
+            client.story_id_from_link("https://aihot.news/stories/abc123/"), "abc123"
+        )
+        self.assertEqual(
+            client.story_id_from_link("https://aihot.news/s/a%20b?ref=hot#top"), "a b"
+        )
+
     @staticmethod
     def _age_cache(api: client.AihotClient, seconds: float) -> None:
         for entry in api._cache.values():

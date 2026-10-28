@@ -38,7 +38,7 @@
 | `/aihot weeklies [数量]` | 周报索引（1–60） |
 | `/aihot monthly [YYYY-MM]` | 最新一期或指定月份的月报 |
 | `/aihot monthlies [数量]` | 月报索引（1–60） |
-| `/aihot story <publicId>` | 事件详情与最近时间线 |
+| `/aihot story <名次\|publicId\|链接>` | 事件详情与最近时间线；1–10 视为当前热点榜名次，也可直接粘贴事件页链接 |
 | `/aihot search <关键词>` | 关键词搜索（2–200 字） |
 | `/aihot reset` | 最新一次 Codex 重置/发卡事件及当前状态 |
 | `/aihot resetwatch on` | 管理员开启本会话重置监控，首次不推送历史 |
