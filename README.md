@@ -1,7 +1,7 @@
 <h1 align="center">astrbot_plugin_aihot</h1>
 
 <p align="center">
-  <a href="https://github.com/wcqqq1214/astrbot_plugin_aihot/releases/tag/1.0.3"><img src="https://img.shields.io/badge/version-1.0.3-4b8bbe?style=flat-square" alt="Version 1.0.3"></a>
+  <a href="https://github.com/wcqqq1214/astrbot_plugin_aihot/releases/latest"><img src="https://img.shields.io/github/v/release/wcqqq1214/astrbot_plugin_aihot?style=flat-square&color=4b8bbe&label=version" alt="Latest release"></a>
   <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-%E2%89%A54.26.8-4b8bbe?style=flat-square" alt="AstrBot ≥ 4.26.8"></a>
   <img src="https://img.shields.io/badge/Python-%E2%89%A53.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python ≥ 3.12">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-blue?style=flat-square" alt="License: AGPL-3.0-or-later"></a>
@@ -19,9 +19,8 @@
 - 周报与月报：`GET /api/v1/weeklies/latest`、`/weeklies/{YYYY-Www}`、`/monthlies/latest`、`/monthlies/{YYYY-MM}`，以及对应索引
 - 事件详情：`GET /api/v1/stories/{publicId}`，按 API 返回顺序展示最近时间线
 - 最新 Codex 重置：`GET /api/v1/codex-resets`，按来源区分额度重置、发重置卡或形式未明确，展示适用范围、预计生效时间和当前状态，附北京时间、中文译文和原帖
-- 实验性重置监控：每 10 分钟检查新增或实质更新（`GET /api/v1/codex-resets/recent`），管理员在目标会话开启
-- 实验性每日推送：管理员在目标会话中执行 `push on` 后启用
-
+- 实验性重置监控：每 10 分钟检查新增或实质更新（`GET /api/v1/codex-resets/recent`），管理员在一个或多个会话中开启
+- 实验性每日推送：管理员在一个或多个会话中执行 `push on` 后启用
 - LLM 工具：注册 `aihot_search_news`、`aihot_latest_daily`、`aihot_hot_topics`，机器人在自然对话中被问到 AI 新闻时可自行调用；可在 AstrBot WebUI 的函数工具管理中停用
 
 插件界面仅承诺本 README 列出的精选动态和关键词搜索功能；其他底层参数按公开接口合同校验，但不作为额外浏览界面承诺。
@@ -104,10 +103,11 @@ git clone https://github.com/wcqqq1214/astrbot_plugin_aihot
 
 ## 数据流与隐私
 
-- 查询词 `q` 会发送到 `https://aihot.news/api/v1/items`；仅发送本次命令所需参数。
+- 查询词 `q` 会发送到 `https://aihot.news/api/v1/items`；仅发送本次命令所需参数。LLM 调用 `aihot_search_news` 时，由模型生成的搜索词同样会发送到该接口。
+- 请求带有标识本插件及仓库地址的 User-Agent，不发送 actor ID 或其他用户标识。
 - `push on` 保存当前会话的 `unified_msg_origin`，用于之后主动投递；`push off` 删除本会话，`push clear` 删除全部。
 - `resetwatch on` 通过 AstrBot 插件 KV 存储在 `data` 下保存目标会话和当前快照的事件 ID/内容哈希；不持久化原帖或完整 API 响应。`resetwatch off` 删除本会话的状态，`resetwatch clear` 删除全部。
-- HTTP 响应和 ETag 只保存在插件进程内的有界内存缓存；不会上传聊天历史。
+- HTTP 响应和 ETag 只保存在插件进程内的有界内存缓存；指令冷却只在内存中记录会话与发送者 ID 和最近查询时间；不会上传聊天历史。
 - 插件不要求、不保存 AI HOT API Key，也不会把聊天内容作为搜索词以外的数据上传。
 - 日志可能记录请求错误和推送目标，部署者应按自己的日志保留策略管理日志。
 
@@ -117,7 +117,7 @@ AI HOT 更新日志显示，《AI HOT 公开使用规则 1.0》已于 **2026-08-
 
 本仓库只提供 AstrBot 客户端代码，不包含 AI HOT 数据副本，也不代表任何具体部署场景已经获准。部署者应自行确认机器人所在会话、产品或服务符合最新规则，不要将插件部署为对外数据代理或镜像。当前实现仅保留有界内存缓存，回复保留 AI HOT 来源链接，并按 API 返回的缓存、条件请求和重试信号访问服务；原始来源的版权和事实准确性仍由相应来源负责。
 
-本项目已经使用新版 `/api/v1` 接口，不使用即将停用的旧 `/api/public` 接口；根据更新日志，旧接口计划于 **2026-12-31** 停止服务，因此本次规则/API 更新不需要迁移代码。
+本项目已经使用新版 `/api/v1` 接口和 `aihot.news` 域名，不使用旧 `/api/public` 接口和旧域名 `aihot.virxact.com`；根据 AI HOT 的接入说明，旧接口和旧域名于 **2026-10-31** 一起停用，因此不需要迁移代码。
 
 条款与接口文档：
 
