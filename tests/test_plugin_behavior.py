@@ -148,6 +148,25 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved, ["target"])
         self.assertEqual(deleted, [])
 
+    async def test_slow_upstream_reply_is_bounded_with_backoff_hint(self) -> None:
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from astrbot_plugin_aihot import main
+
+        plugin = self.AihotPlugin(SimpleNamespace(), {})
+        event = SimpleNamespace(plain_result=lambda text: text)
+        try:
+            with patch.object(main, "INTERACTIVE_TIMEOUT_SECONDS", 0.01):
+                text = await plugin._run(event, lambda: asyncio.sleep(10), str)
+                self.assertIn("响应超时", text)
+                plugin._client._note_backoff(42)
+                text = await plugin._run(event, lambda: asyncio.sleep(10), str)
+            self.assertIn("请约 42 秒后再试", text)
+        finally:
+            await plugin._client.close()
+
     async def test_handlers_are_registered_on_plugin_module(self) -> None:
         from astrbot.core.star.star_handler import star_handlers_registry
 

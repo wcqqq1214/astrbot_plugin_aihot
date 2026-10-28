@@ -252,6 +252,21 @@ class AihotClientBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, {"items": []})
         self.assertEqual(self.sleeps, [120.0])
 
+    async def test_retry_after_is_exposed_as_backoff_remaining(self) -> None:
+        def handler(request):
+            self.calls += 1
+            if self.calls == 1:
+                return httpx.Response(429, headers={"retry-after": "120"})
+            return httpx.Response(200, json={"items": []})
+
+        api = await self._client(handler)
+        try:
+            self.assertEqual(api.backoff_remaining(), 0.0)
+            await api.get_hot_topics()
+            self.assertGreater(api.backoff_remaining(), 100)
+        finally:
+            await api.close()
+
     async def test_retry_after_http_date_is_honored_for_503(self) -> None:
         retry_at = datetime.now(UTC) + timedelta(seconds=20)
 

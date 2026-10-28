@@ -202,6 +202,8 @@ class AihotClient:
         self._etags: dict[str, str] = {}
         self._inflight: dict[str, asyncio.Task[dict[str, Any]]] = {}
         self._closed = False
+        # Monotonic deadline of the latest server back-pressure signal.
+        self._backoff_until = 0.0
         # A test seam that also makes all sleeps easy to audit.
         self._sleep: Callable[[float], Awaitable[None]] = sleep or asyncio.sleep
 
@@ -227,6 +229,14 @@ class AihotClient:
             if endpoint == prefix or endpoint.startswith(prefix + "/"):
                 return seconds
         return default
+
+    def backoff_remaining(self) -> float:
+        """Seconds until the latest 429/503 Retry-After window ends."""
+
+        return max(0.0, self._backoff_until - time.monotonic())
+
+    def _note_backoff(self, delay: float) -> None:
+        self._backoff_until = max(self._backoff_until, time.monotonic() + delay)
 
     def _default_freshness(self, path: str) -> int:
         return self._match_prefix(path, THROTTLE_SECONDS, DEFAULT_THROTTLE_SECONDS)
@@ -432,6 +442,7 @@ class AihotClient:
                         return stale
                     raise AihotAPIError.from_response(response)
                 delay = _parse_retry_after(response)
+                self._note_backoff(delay)
                 self._logger.warning("AI HOT 429 for %s, retrying in %.1fs", url, delay)
                 await self._sleep(delay)
                 continue
@@ -450,6 +461,7 @@ class AihotClient:
                     raise AihotAPIError.from_response(response)
                 if response.status_code == httpx.codes.SERVICE_UNAVAILABLE:
                     delay = _parse_retry_after(response, default=min(2**retry_5xx, 30))
+                    self._note_backoff(delay)
                 else:
                     delay = min(2**retry_5xx, 30)
                 self._logger.warning(

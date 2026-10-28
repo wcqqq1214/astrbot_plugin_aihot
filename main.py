@@ -8,8 +8,10 @@ running AstrBot process.
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import inspect
+import math
 from zoneinfo import ZoneInfo
 
 from astrbot.api import AstrBotConfig
@@ -35,6 +37,9 @@ PUSH_TARGET_KV = "aihot_push_target"
 DEFAULT_PUSH_TIME = "08:00"
 DEFAULT_PUSH_TZ = "Asia/Shanghai"
 POLL_MINUTES = POLL_SECONDS // 60
+# Upper bound for a chat command waiting on AI HOT.  The shared request keeps
+# honouring Retry-After in the background and fills the cache for later.
+INTERACTIVE_TIMEOUT_SECONDS = 20.0
 
 
 class _NotBareAihotFilter(CustomFilter):
@@ -208,7 +213,11 @@ class AihotPlugin(Star):
             target = str(getattr(event, "unified_msg_origin", "") or "").strip()
             if not target:
                 return event.plain_result("开启失败：当前会话没有可保存的目标。")
-            await self._reset_monitor.enable(target)
+            await asyncio.wait_for(
+                self._reset_monitor.enable(target), INTERACTIVE_TIMEOUT_SECONDS
+            )
+        except TimeoutError:
+            return event.plain_result(self._busy_text())
         except AihotError as exc:
             return event.plain_result(self._error_text(exc))
         except Exception as exc:  # noqa: BLE001
@@ -384,7 +393,9 @@ class AihotPlugin(Star):
         """Run an API call with shared user-facing error handling."""
 
         try:
-            data = await coro_factory()
+            data = await asyncio.wait_for(coro_factory(), INTERACTIVE_TIMEOUT_SECONDS)
+        except TimeoutError:
+            return event.plain_result(self._busy_text())
         except ValueError as exc:
             return event.plain_result(f"参数有误：{exc}")
         except AihotError as exc:
@@ -430,6 +441,12 @@ class AihotPlugin(Star):
         except (TypeError, ValueError):
             hour, minute = 8, 0
         return hour, minute
+
+    def _busy_text(self) -> str:
+        remaining = self._client.backoff_remaining()
+        if remaining > 0:
+            return f"AI HOT 正在限流，请约 {math.ceil(remaining)} 秒后再试。"
+        return "AI HOT 响应超时，请稍后再试。"
 
     @staticmethod
     def _error_text(exc: AihotError) -> str:
