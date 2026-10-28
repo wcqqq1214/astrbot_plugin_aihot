@@ -609,8 +609,8 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
 
         return self.stored[RESET_STATE_KV]["subscriptions"]
 
-    def stored_fingerprints(self, target="session"):
-        return self.stored_subscriptions()[target]["fingerprints"]
+    def stored_events(self, target="session"):
+        return self.stored_subscriptions()[target]["events"]
 
     async def test_baseline_scan_timestamp_and_bookkeeping_edits_are_silent(self):
         await self.monitor.enable("session")
@@ -685,7 +685,10 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.send.assert_awaited_once()
         self.assertIn("After", self.send.call_args.args[1])
         self.assertTrue(
-            all(v.startswith("fields-v3:") for v in self.stored_fingerprints().values())
+            all(
+                isinstance(v, dict) and "fields" in v
+                for v in self.stored_events().values()
+            )
         )
         await self.monitor.close()
         restored = self.make_monitor()
@@ -709,7 +712,10 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         await self.monitor.poll()
         self.send.assert_not_awaited()
         self.assertTrue(
-            all(v.startswith("fields-v3:") for v in self.stored_fingerprints().values())
+            all(
+                isinstance(v, dict) and "fields" in v
+                for v in self.stored_events().values()
+            )
         )
 
     async def test_formatter_wording_changes_do_not_replay_history(self):
@@ -762,10 +768,10 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.send.return_value = False
         with self.assertRaises(AihotError):
             await self.monitor.poll()
-        self.assertNotIn("new", self.monitor.fingerprints("session"))
+        self.assertNotIn("new", self.monitor.event_states("session"))
         self.send.return_value = True
         await self.monitor.poll()
-        self.assertIn("new", self.monitor.fingerprints("session"))
+        self.assertIn("new", self.monitor.event_states("session"))
 
     async def test_long_notifications_deliver_every_event_and_retry_unfinished(self):
         from astrbot_plugin_aihot.formatter import MAX_MESSAGE_CHARS
@@ -782,7 +788,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.send.side_effect = [True, RuntimeError("second page failed")]
         with self.assertRaises(RuntimeError):
             await self.monitor.poll()
-        acknowledged = set(self.monitor.fingerprints("session")) - {"old"}
+        acknowledged = set(self.monitor.event_states("session")) - {"old"}
         self.assertGreater(len(acknowledged), 0)
         self.assertLess(len(acknowledged), 8)
         successful_text = self.send.await_args_list[0].args[1]
@@ -805,7 +811,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 for call in self.send.await_args_list
             )
         )
-        self.assertEqual(len(self.monitor.fingerprints("session")), 9)
+        self.assertEqual(len(self.monitor.event_states("session")), 9)
         sent = self.send.await_count
         await self.monitor.poll()
         self.assertEqual(self.send.await_count, sent)
@@ -819,7 +825,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         text = "\n".join(call.args[1] for call in self.send.await_args_list)
         for i in range(35):
             self.assertIn(f"EVENT-{i}!", text)
-        self.assertEqual(len(self.monitor.fingerprints("session")), 36)
+        self.assertEqual(len(self.monitor.event_states("session")), 36)
 
     async def test_failed_full_snapshot_delivery_retries_old_events_next_poll(self):
         await self.monitor.enable("a")
@@ -860,7 +866,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         await self.monitor.enable("session")
         self.payload["events"] = []
         await self.monitor.poll(full=True)
-        self.assertEqual(self.monitor.fingerprints("session"), {})
+        self.assertEqual(self.monitor.event_states("session"), {})
         self.send.assert_not_awaited()
 
     async def test_regular_checks_poll_recent_window_and_keep_older_baseline(self):
@@ -871,7 +877,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.client.get_codex_resets.assert_not_awaited()
         self.client.get_recent_codex_resets.assert_awaited_once()
         self.send.assert_awaited_once()
-        self.assertEqual(set(self.monitor.fingerprints("session")), {"old", "new"})
+        self.assertEqual(set(self.monitor.event_states("session")), {"old", "new"})
 
     async def test_full_and_recent_source_windows_do_not_replay_updates(self):
         self.payload["events"][0]["posts"] = [
@@ -994,7 +1000,88 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.payload["historyFrom"] = "2026-10-21T00:00:00+08:00"
         await self.monitor.poll(full=False)
         self.send.assert_not_awaited()
-        self.assertIn("old", self.stored_subscriptions()["session"]["source_views"])
+        self.assertIn("old", self.stored_subscriptions()["session"]["events"])
+
+    async def test_version_two_source_views_survive_migration_and_restart(self):
+        from astrbot_plugin_aihot.reset_monitor import RESET_STATE_KV, _source_view
+
+        view = _source_view(self.payload["events"][0])
+        self.stored[RESET_STATE_KV] = {
+            "version": 2,
+            "subscriptions": {
+                "session": {
+                    "fingerprints": {"old": "fields-v3:older-window-hash"},
+                    "source_views": {"old": view},
+                }
+            },
+        }
+        await self.monitor.restore()
+        self.assertEqual(
+            self.stored_subscriptions()["session"], {"events": {"old": view}}
+        )
+        await self.monitor.close()
+        restored = self.make_monitor()
+        await restored.restore()
+        await restored.poll()
+        self.send.assert_not_awaited()
+        self.payload["events"][0]["status"] = "confirmed"
+        await restored.poll()
+        self.send.assert_awaited_once()
+
+    async def test_pending_legacy_migration_survives_restart_and_delivery_failure(self):
+        from astrbot_plugin_aihot.reset_monitor import RESET_STATE_KV, _fingerprint
+
+        self.payload["events"][0]["title"] = "Unchanged baseline"
+        self.payload["events"].append(self.event("changed"))
+        self.stored[RESET_STATE_KV] = {
+            "version": 2,
+            "subscriptions": {
+                "session": {
+                    "fingerprints": {
+                        event["id"]: _fingerprint(event)
+                        for event in self.payload["events"]
+                    }
+                }
+            },
+        }
+        await self.monitor.restore()
+        await self.monitor.close()
+        restored = self.make_monitor()
+        await restored.restore()
+        self.payload["events"][1]["title"] = "Changed while stopped"
+        self.send.side_effect = RuntimeError("offline")
+        with self.assertRaises(RuntimeError):
+            await restored.poll()
+        self.send.side_effect = None
+        self.send.return_value = True
+        await restored.poll()
+        await restored.poll()
+        self.assertEqual(self.send.await_count, 2)
+        self.assertIn("Changed while stopped", self.send.call_args.args[1])
+        self.assertNotIn("Unchanged baseline", self.send.call_args.args[1])
+        self.assertTrue(
+            all(isinstance(view, dict) for view in self.stored_events().values())
+        )
+
+    async def test_invalid_persisted_state_does_not_start_monitoring(self):
+        from astrbot_plugin_aihot.reset_monitor import RESET_STATE_KV
+
+        for state in (
+            {"version": 1, "target": "session"},
+            {
+                "version": 3,
+                "subscriptions": {
+                    "session": {"events": {"old": {"fields": "hash", "posts": [{}]}}}
+                },
+            },
+        ):
+            with self.subTest(state=state):
+                self.stored[RESET_STATE_KV] = state
+                monitor = self.make_monitor()
+                await monitor.restore()
+                self.assertEqual(monitor.targets, [])
+                self.assertIsNone(monitor._task)
+        self.send.assert_not_awaited()
 
     async def test_unsubscribe_keeps_another_sessions_concurrent_ack(self):
         import asyncio
@@ -1018,7 +1105,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         release.set()
         await asyncio.gather(poll, disable)
         self.assertEqual(self.monitor.targets, ["a"])
-        self.assertIn("new", self.monitor.fingerprints("a"))
+        self.assertIn("new", self.monitor.event_states("a"))
 
     async def test_restored_monitor_reconciles_with_a_full_snapshot_first(self):
         await self.monitor.enable("session")
@@ -1072,8 +1159,8 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         }
         await self.monitor.restore()
         self.assertEqual(self.monitor.targets, ["session"])
-        self.assertEqual(self.stored[RESET_STATE_KV]["version"], 2)
-        self.assertEqual(self.stored_fingerprints(), {"old": "x"})
+        self.assertEqual(self.stored[RESET_STATE_KV]["version"], 3)
+        self.assertEqual(self.stored_events(), {"old": "x"})
 
     async def test_disable_deletes_subscription_and_stops_requests(self):
         await self.monitor.enable("session")
@@ -1214,8 +1301,8 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
             status_event = SimpleNamespace(unified_msg_origin="session")
             self.assertIn("未开启", plugin._resetwatch_status_text("session"))
             plugin._reset_monitor.state = {
-                "version": 2,
-                "subscriptions": {"session": {"fingerprints": {}}},
+                "version": 3,
+                "subscriptions": {"session": {"events": {}}},
             }
             plugin._reset_monitor.last_error = "offline"
             from datetime import UTC, datetime

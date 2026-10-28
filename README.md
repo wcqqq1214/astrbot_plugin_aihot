@@ -107,6 +107,7 @@ git clone https://github.com/wcqqq1214/astrbot_plugin_aihot
 - 请求带有标识本插件及仓库地址的 User-Agent，不发送 actor ID 或其他用户标识。
 - `push on` 保存当前会话的 `unified_msg_origin`，用于之后主动投递；`push off` 删除本会话，`push clear` 删除全部。
 - `resetwatch on` 通过 AstrBot 插件 KV 存储在 `data` 下保存目标会话、事件 ID、内容哈希及来源帖发布时间；不持久化原帖文本、原帖链接或完整 API 响应。`resetwatch off` 删除本会话的状态，`resetwatch clear` 删除全部。
+- 重置监控状态会从 v1/v2 自动迁移到 v3，统一保存每个事件的去重基线。回退到不支持 v3 存储格式的旧插件版本后，需要在目标会话重新执行 `resetwatch on`。
 - HTTP 响应和 ETag 只保存在插件进程内的有界内存缓存；指令冷却只在内存中记录会话与发送者 ID 和最近查询时间；不会上传聊天历史。
 - 插件不要求、不保存 AI HOT API Key，也不会把聊天内容作为搜索词以外的数据上传。
 - 日志可能记录请求错误和推送目标，部署者应按自己的日志保留策略管理日志。
