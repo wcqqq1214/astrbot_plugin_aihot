@@ -306,6 +306,157 @@ def format_latest_codex_reset(data: dict) -> str:
     ).replace("Codex 重置记录", "Codex 最新重置", 1)
 
 
+_RESET_TYPE_LABELS = {
+    "direct_reset": "重置（形式未明确）",
+    "reset_credit": "发重置卡",
+}
+_RESET_STATUS_LABELS = {
+    "announced": "预告",
+    "in_progress": "进行中（尚未确认完成）",
+    "confirmed": "已确认",
+    "expired_unconfirmed": "预计窗口已过（尚未确认）",
+    "likely_completed": "推测已完成（非官方确认）",
+}
+_RESET_ESTIMATE_BASIS_LABELS = {
+    "model": "模型推算",
+    "source": "来源时间",
+    "source_day": "来源日期推算",
+    "history": "历史规律推算",
+}
+_RESET_POST_TEXT_KEYS = ("fullText", "text", "fullOriginalText", "originalText")
+
+
+def _pick(obj: dict, keys: tuple[str, ...]) -> dict:
+    return {key: obj.get(key) for key in keys}
+
+
+def codex_reset_view(event: dict) -> dict:
+    """Resolve exactly the source values one reset entry displays.
+
+    The view contains API values and codes, never rendered labels, so wording
+    changes in this module cannot change deduplication fingerprints.  Text is
+    normalised with the same clipping the renderer applies.
+    """
+
+    presentation = event.get("presentation") or {}
+    # A qualified but unknown scope must not fall back to a legacy claim.
+    scope = presentation.get("scopeLabel") if presentation else event.get("scope")
+    if presentation.get("scopeKnown") is False:
+        scope = None
+    schedule = event.get("schedule") or {}
+    estimate = event.get("estimate") or {}
+    confirmation_note = None
+    if not event.get("confirmedAt") and event.get("status") == "confirmed":
+        confirmation_note = (
+            "receipt_review"
+            if event.get("confirmationBasis") == "receipt_review"
+            else "confirmed"
+        )
+    posts = event.get("posts") or []
+    label = _clip(event.get("displayLabel"))
+    return {
+        "label": label,
+        "type": None if label else event.get("type"),
+        "status": presentation.get("status") or event.get("status"),
+        "title": _clip(event.get("title")),
+        "scope": _clip(scope),
+        "products": _clip(presentation.get("productsZh")),
+        "reportedAt": presentation.get("reportedAt") or None,
+        "schedule": (
+            {
+                **_pick(schedule, ("from", "through")),
+                "label": _clip(schedule.get("label")),
+            }
+            if schedule
+            else None
+        ),
+        "timeInferred": bool(schedule and presentation.get("timeInferred")),
+        "estimate": (
+            {
+                **_pick(estimate, ("from", "through", "basis")),
+                "label": _clip(estimate.get("label")),
+                "reason": _clip(estimate.get("reason")),
+            }
+            if estimate
+            else None
+        ),
+        "occurredOn": _clip(event.get("occurredOn"), 80),
+        "confirmedAt": event.get("confirmedAt") or None,
+        "confirmationNote": confirmation_note,
+        "posts": [
+            {
+                "stage": _clip(post.get("stage"), 80),
+                "publishedAt": post.get("publishedAt") or None,
+                "text": _clip(
+                    next(
+                        (
+                            post.get(key)
+                            for key in _RESET_POST_TEXT_KEYS
+                            if post.get(key)
+                        ),
+                        None,
+                    )
+                ),
+                "url": _clip(post.get("url"), MAX_LINK_CHARS),
+            }
+            for post in posts[:MAX_RESET_POSTS]
+        ],
+        "postCount": len(posts),
+        "url": _clip(event.get("url"), MAX_LINK_CHARS),
+    }
+
+
+def _time_range(part: dict) -> str:
+    return part["label"] or (
+        f"{_beijing_time(part.get('from'))} 至 {_beijing_time(part.get('through'))}"
+    )
+
+
+def _append_reset_event(lines: list[str], view: dict) -> None:
+    label = view["label"] or _RESET_TYPE_LABELS.get(
+        view["type"], _RESET_TYPE_LABELS["direct_reset"]
+    )
+    status = _RESET_STATUS_LABELS.get(view["status"], "未知")
+    lines.append(f"\n【{label}｜{status}】{view['title']}")
+    lines.append(f"适用范围：{view['scope'] or '未明确'}")
+    if view["products"]:
+        lines.append(f"适用产品：{view['products']}")
+    if view["reportedAt"]:
+        lines.append(
+            "开始生效公告时间（非到账或完成时间）：" + _beijing_time(view["reportedAt"])
+        )
+    if view["schedule"]:
+        lines.append(f"原始预告（非实际执行时间）：{_time_range(view['schedule'])}")
+        if view["timeInferred"]:
+            lines.append("预告时间换算含日期或时区推断。")
+    estimate = view["estimate"]
+    if estimate:
+        lines.append(f"预计生效（仅供参考，以实际到账为准）：{_time_range(estimate)}")
+        basis = _RESET_ESTIMATE_BASIS_LABELS.get(estimate["basis"], "未知")
+        lines.append(f"预计依据：{basis}")
+        if estimate["reason"]:
+            lines.append(f"预计说明：{estimate['reason']}")
+    lines.append(f"已核实发生日期：{view['occurredOn'] or '未知'}")
+    if view["confirmedAt"]:
+        lines.append(
+            "确认帖时间（非精确执行时间）：" + _beijing_time(view["confirmedAt"])
+        )
+    elif view["confirmationNote"]:
+        basis = "回执核验" if view["confirmationNote"] == "receipt_review" else "已确认"
+        lines.append(f"确认依据：{basis}；确认帖时间未知。")
+    for post in view["posts"]:
+        lines.append(
+            f"· {post['stage'] or '来源帖'}（{_beijing_time(post['publishedAt'])}）"
+        )
+        lines.append("  " + post["text"])
+        if post["url"]:
+            lines.append(f"  原帖：{post['url']}")
+    if view["postCount"] > MAX_RESET_POSTS:
+        lines.append(f"…（另有 {view['postCount'] - MAX_RESET_POSTS} 条来源帖未显示）")
+    if view["url"]:
+        lines.append(f"详情：{view['url']}")
+
+
 def format_codex_resets(
     data: dict, show: int = 5, *, notification: bool = False
 ) -> str:
@@ -322,88 +473,6 @@ def format_codex_resets(
     if not events:
         lines.append("暂无公开重置记录。")
     for event in events[:visible]:
-        presentation = event.get("presentation") or {}
-        label = _clip(event.get("displayLabel")) or {
-            "direct_reset": "重置（形式未明确）",
-            "reset_credit": "发重置卡",
-        }.get(event.get("type"), "重置（形式未明确）")
-        status = {
-            "announced": "预告",
-            "in_progress": "进行中（尚未确认完成）",
-            "confirmed": "已确认",
-            "expired_unconfirmed": "预计窗口已过（尚未确认）",
-            "likely_completed": "推测已完成（非官方确认）",
-        }.get(presentation.get("status") or event.get("status"), "未知")
-        lines.append(f"\n【{label}｜{status}】{_clip(event.get('title'))}")
-        # A qualified but unknown scope must not fall back to a legacy claim.
-        scope = presentation.get("scopeLabel") if presentation else event.get("scope")
-        if presentation.get("scopeKnown") is False:
-            scope = None
-        lines.append(f"适用范围：{_clip(scope) or '未明确'}")
-        if presentation.get("productsZh"):
-            lines.append(f"适用产品：{_clip(presentation['productsZh'])}")
-        if presentation.get("reportedAt"):
-            lines.append(
-                "开始生效公告时间（非到账或完成时间）："
-                + _beijing_time(presentation["reportedAt"])
-            )
-        schedule = event.get("schedule") or {}
-        if schedule:
-            announced_time = _clip(schedule.get("label")) or (
-                f"{_beijing_time(schedule.get('from'))} 至 "
-                f"{_beijing_time(schedule.get('through'))}"
-            )
-            lines.append(f"原始预告（非实际执行时间）：{announced_time}")
-            if presentation.get("timeInferred"):
-                lines.append("预告时间换算含日期或时区推断。")
-        estimate = event.get("estimate") or {}
-        if estimate:
-            window = _clip(estimate.get("label")) or (
-                f"{_beijing_time(estimate.get('from'))} 至 "
-                f"{_beijing_time(estimate.get('through'))}"
-            )
-            lines.append(f"预计生效（仅供参考，以实际到账为准）：{window}")
-            basis = {
-                "model": "模型推算",
-                "source": "来源时间",
-                "source_day": "来源日期推算",
-                "history": "历史规律推算",
-            }.get(estimate.get("basis"), "未知")
-            lines.append(f"预计依据：{basis}")
-            if estimate.get("reason"):
-                lines.append(f"预计说明：{_clip(estimate['reason'])}")
-        lines.append(f"已核实发生日期：{_clip(event.get('occurredOn'), 80) or '未知'}")
-        if event.get("confirmedAt"):
-            lines.append(
-                "确认帖时间（非精确执行时间）：" + _beijing_time(event["confirmedAt"])
-            )
-        elif event.get("status") == "confirmed":
-            basis = (
-                "回执核验"
-                if event.get("confirmationBasis") == "receipt_review"
-                else "已确认"
-            )
-            lines.append(f"确认依据：{basis}；确认帖时间未知。")
-        posts = event.get("posts") or []
-        for post in posts[:MAX_RESET_POSTS]:
-            lines.append(
-                f"· {_clip(post.get('stage'), 80) or '来源帖'}"
-                f"（{_beijing_time(post.get('publishedAt'))}）"
-            )
-            lines.append(
-                "  "
-                + _clip(
-                    post.get("fullText")
-                    or post.get("text")
-                    or post.get("fullOriginalText")
-                    or post.get("originalText")
-                )
-            )
-            if post.get("url"):
-                lines.append(f"  原帖：{_clip(post['url'], MAX_LINK_CHARS)}")
-        if len(posts) > MAX_RESET_POSTS:
-            lines.append(f"…（另有 {len(posts) - MAX_RESET_POSTS} 条来源帖未显示）")
-        if event.get("url"):
-            lines.append(f"详情：{_clip(event['url'], MAX_LINK_CHARS)}")
+        _append_reset_event(lines, codex_reset_view(event))
     lines.append("\n日历：https://aihot.news/codex-reset")
     return _finish(lines, omitted=len(events) - visible)

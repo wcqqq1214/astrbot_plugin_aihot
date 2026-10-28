@@ -307,7 +307,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("After", self.send.call_args.args[1])
         self.assertTrue(
             all(
-                v.startswith("display-v2:")
+                v.startswith("fields-v3:")
                 for v in self.stored[RESET_STATE_KV]["fingerprints"].values()
             )
         )
@@ -316,6 +316,42 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         await restored.restore()
         await restored.poll()
         self.send.assert_awaited_once()
+
+    async def test_rendered_text_fingerprints_are_adopted_without_replay(self):
+        from astrbot_plugin_aihot.reset_monitor import RESET_STATE_KV
+
+        self.payload["events"].append(self.event("other", title="Other"))
+        self.stored[RESET_STATE_KV] = {
+            "version": 1,
+            "target": "session",
+            "fingerprints": {
+                "old": "display-v2:" + "0" * 64,
+                "other": "display-v2:" + "1" * 64,
+            },
+        }
+        await self.monitor.restore()
+        await self.monitor.poll()
+        self.send.assert_not_awaited()
+        self.assertTrue(
+            all(
+                v.startswith("fields-v3:")
+                for v in self.stored[RESET_STATE_KV]["fingerprints"].values()
+            )
+        )
+
+    async def test_formatter_wording_changes_do_not_replay_history(self):
+        from unittest.mock import patch
+
+        from astrbot_plugin_aihot import formatter
+
+        await self.monitor.enable("session")
+        reworded = {
+            key: value + "（新文案）"
+            for key, value in formatter._RESET_STATUS_LABELS.items()
+        }
+        with patch.object(formatter, "_RESET_STATUS_LABELS", reworded):
+            await self.monitor.poll()
+        self.send.assert_not_awaited()
 
     async def test_partial_delivery_failure_retries_only_unacknowledged_event(self):
         await self.monitor.enable("session")

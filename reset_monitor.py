@@ -8,7 +8,7 @@ import json
 import time
 
 from .client import AihotError
-from .formatter import format_codex_resets
+from .formatter import codex_reset_view, format_codex_resets
 
 RESET_STATE_KV = "aihot_reset_watch"
 # Upstream collects every 10 minutes and allows one read per client per
@@ -19,10 +19,18 @@ POLL_SECONDS = 600
 FULL_SYNC_SECONDS = 6 * 60 * 60
 
 
+FINGERPRINT_PREFIX = "fields-v3:"
+# Earlier releases hashed the rendered notification text.  Those hashes cannot
+# be recomputed once the wording changes, so they are adopted silently.
+_RENDERED_TEXT_PREFIX = "display-v2:"
+
+
 def _fingerprint(event: dict) -> str:
-    # Hash exactly the bounded notification, excluding the scan watermark.
-    text = format_codex_resets({"events": [event]}, 1, notification=True)
-    return "display-v2:" + hashlib.sha256(text.encode()).hexdigest()
+    # Hash the displayed source values, not the rendered text, so wording
+    # changes in the formatter never replay history to subscribers.
+    view = codex_reset_view(event)
+    encoded = json.dumps(view, ensure_ascii=False, sort_keys=True).encode()
+    return FINGERPRINT_PREFIX + hashlib.sha256(encoded).hexdigest()
 
 
 def _legacy_fingerprint(event: dict) -> str:
@@ -160,7 +168,10 @@ class ResetMonitor:
                 old_fingerprint = previous.get(event["id"])
                 if old_fingerprint == fingerprint:
                     continue
-                if old_fingerprint == _legacy_fingerprint(event):
+                if old_fingerprint is not None and (
+                    old_fingerprint.startswith(_RENDERED_TEXT_PREFIX)
+                    or old_fingerprint == _legacy_fingerprint(event)
+                ):
                     acknowledged[event["id"]] = fingerprint
                     continue
                 text = format_codex_resets(
