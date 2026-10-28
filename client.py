@@ -39,7 +39,9 @@ DEFAULT_STALE_IF_ERROR_SECONDS = 300
 MAX_5XX_RETRIES = 3
 MAX_429_RETRIES = 3
 REQUEST_TIMEOUT = 15.0
-MAX_CACHE_ENTRIES = 512
+# Each entry may hold a full response; keyword searches create one entry per
+# query, so keep the bound small.
+MAX_CACHE_ENTRIES = 128
 
 VALID_MODES = ("selected", "all")
 VALID_WINDOWS = ("24h", "7d")
@@ -307,6 +309,13 @@ class AihotClient:
         return entry
 
     def _evict_cache(self) -> None:
+        # Entries past their stale-if-error window can never be served again.
+        now = time.monotonic()
+        for url in [
+            u for u, e in self._cache.items() if not self._can_use_stale(e, now)
+        ]:
+            self._cache.pop(url, None)
+            self._etags.pop(url, None)
         while len(self._cache) > MAX_CACHE_ENTRIES:
             oldest_url = min(self._cache, key=lambda key: self._cache[key]["at"])
             self._cache.pop(oldest_url, None)

@@ -75,6 +75,27 @@ class AihotClientBehaviorTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await api.close()
 
+    async def test_cache_drops_unservable_entries_and_stays_bounded(self) -> None:
+        def handler(request):
+            return httpx.Response(
+                200,
+                json={"items": []},
+                headers={"cache-control": "s-maxage=60, stale-if-error=60"},
+            )
+
+        api = await self._client(handler)
+        try:
+            await api.get_items(q="first")
+            self._age_cache(api, 121)
+            await api.get_items(q="second")
+            self.assertEqual(len(api._cache), 1)
+            self.assertEqual(len(api._etags), 0)
+            for i in range(client.MAX_CACHE_ENTRIES + 5):
+                await api.get_items(q=f"query-{i}")
+            self.assertEqual(len(api._cache), client.MAX_CACHE_ENTRIES)
+        finally:
+            await api.close()
+
     @staticmethod
     def _age_cache(api: client.AihotClient, seconds: float) -> None:
         for entry in api._cache.values():
