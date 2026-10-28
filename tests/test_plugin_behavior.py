@@ -298,6 +298,27 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         event.get_platform_name = lambda: "aiocqhttp"
         self.assertEqual(plugin._proactive_note(event), "")
 
+    async def test_items_and_search_fetch_only_what_one_reply_shows(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        plugin = self.AihotPlugin(SimpleNamespace(), {"items_show_limit": 8})
+        plugin._client.get_items = AsyncMock(
+            return_value={"items": [{"title": "t"}] * 8}
+        )
+        event = SimpleNamespace(plain_result=lambda text: text)
+        try:
+            text = await plugin._aihot_items(event, 50)
+            self.assertEqual(plugin._client.get_items.call_args.kwargs["limit"], 8)
+            self.assertIn("单条回复最多显示 8 条", text)
+            await plugin._aihot_items(event, 3)
+            self.assertEqual(plugin._client.get_items.call_args.kwargs["limit"], 3)
+            text = await plugin._aihot_search(event, "agent")
+            self.assertEqual(plugin._client.get_items.call_args.kwargs["limit"], 8)
+            self.assertTrue(text.startswith("搜索“agent”"))
+        finally:
+            await plugin._client.close()
+
     async def test_handlers_are_registered_on_plugin_module(self) -> None:
         from astrbot.core.star.star_handler import star_handlers_registry
 

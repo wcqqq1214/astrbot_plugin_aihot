@@ -3,7 +3,7 @@
     "description": "单条回复中最多展示的动态条数",
     "type": "int",
     "default": 10,
-    "hint": "单条回复中最多展示的动态条数"
+    "hint": "同时决定向 AI HOT 请求的条数，最大 30"
   },
   "push_enable": {
     "description": "启用实验性每日定时推送；必须先在目标会话执行 /aihot push on",

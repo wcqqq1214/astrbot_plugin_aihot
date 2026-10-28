@@ -332,6 +332,17 @@ class FormatterBehaviorTests(unittest.TestCase):
                 self.assertTrue(text.endswith(ATTR_TEXT_NO_LINK))
         self.assertIn("https://o/1", format_items({"items": [item]}, 5))
 
+    def test_items_note_display_cap_and_custom_title(self) -> None:
+        items = {"items": [{"title": f"item-{i}"} for i in range(10)]}
+        text = format_items(items, 10, requested=50)
+        self.assertIn("单条回复最多显示 10 条", text)
+        self.assertNotIn("按请求", text)
+        self.assertNotIn("单条回复最多", format_items(items, 10, requested=10))
+        few = {"items": [{"title": "only"}]}
+        self.assertNotIn("单条回复最多", format_items(few, 10, requested=50))
+        self.assertTrue(format_items(few, 5, title="搜索“x”").startswith("搜索“x”"))
+        self.assertIn("另有 5 条未显示", format_items(items, 5))
+
 
 if __name__ == "__main__":
     unittest.main()

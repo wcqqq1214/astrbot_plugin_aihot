@@ -24,6 +24,7 @@ from astrbot.core.star.filter.command import GreedyStr
 from .client import AihotAPIError, AihotClient, AihotDataError, AihotError
 from .formatter import (
     ATTR_TEXT,
+    MAX_ITEMS_PER_REPLY,
     format_dailies_index,
     format_daily,
     format_hot_topics,
@@ -106,11 +107,15 @@ class AihotPlugin(Star):
 
     @_aihot_group.command("items")
     async def _aihot_items(self, event: AstrMessageEvent, limit: int = 10):
-        show = self._int_config("items_show_limit", 10)
+        show = self._show_limit()
+        # Fetch only what one reply can show; 0 still fails API validation.
+        fetch = min(limit, show)
         return await self._run(
             event,
-            lambda: self._client.get_items(limit=limit),
-            self._renderer(format_items, min(limit, show)),
+            lambda: self._client.get_items(limit=fetch),
+            lambda data: format_items(
+                data, show, requested=limit, show_links=self._show_links()
+            ),
         )
 
     @_aihot_group.command("hot")
@@ -149,18 +154,18 @@ class AihotPlugin(Star):
 
     @_aihot_group.command("search")
     async def _aihot_search(self, event: AstrMessageEvent, keyword: GreedyStr):
-        show = self._int_config("items_show_limit", 10)
+        show = self._show_limit()
 
         def _search_formatter(data: dict) -> str:
             if not (data.get("items") or []):
                 return f"AI HOT：没有找到与“{keyword}”相关的动态。"
-            return format_items(data, show, show_links=self._show_links()).replace(
-                "AI HOT 动态", f"搜索“{keyword}”", 1
+            return format_items(
+                data, show, title=f"搜索“{keyword}”", show_links=self._show_links()
             )
 
         return await self._run(
             event,
-            lambda: self._client.get_items(q=keyword, mode="all", limit=50),
+            lambda: self._client.get_items(q=keyword, mode="all", limit=show),
             _search_formatter,
         )
 
@@ -489,6 +494,9 @@ class AihotPlugin(Star):
             result = save()
             if inspect.isawaitable(result):
                 await result
+
+    def _show_limit(self) -> int:
+        return min(self._int_config("items_show_limit", 10), MAX_ITEMS_PER_REPLY)
 
     def _int_config(self, key: str, default: int) -> int:
         try:

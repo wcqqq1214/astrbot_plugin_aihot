@@ -117,21 +117,32 @@ def _finish(lines: list[str], *, omitted: int = 0, show_links: bool = True) -> s
     return result[: MAX_MESSAGE_CHARS - len(notice)].rstrip() + notice
 
 
-def format_items(data: dict, show: int, *, show_links: bool = True) -> str:
-    """Render a v1 ``items`` response without silently dropping entries."""
+def format_items(
+    data: dict,
+    show: int,
+    *,
+    requested: int | None = None,
+    title: str = "AI HOT 动态",
+    show_links: bool = True,
+) -> str:
+    """Render a v1 ``items`` response without silently dropping entries.
+
+    ``requested`` is the count the user asked for; when it exceeds what one
+    reply may show, the reply says so instead of implying fewer exist.
+    """
 
     items = _dicts(data.get("items"))
     if not items:
         return "AI HOT：当前没有符合条件的动态。"
     try:
-        requested = max(1, int(show))
+        limit = max(1, int(show))
     except (TypeError, ValueError):
-        requested = 10
-    visible = min(requested, MAX_ITEMS_PER_REPLY, len(items))
-    lines = ["AI HOT 动态"]
+        limit = 10
+    limit = min(limit, MAX_ITEMS_PER_REPLY)
+    visible = min(limit, len(items))
+    lines = [title]
     for i, item in enumerate(items[:visible], 1):
-        title = _clip(item.get("title")) or "（无标题）"
-        lines.append(f"{i}. {title}")
+        lines.append(f"{i}. {_clip(item.get('title')) or '（无标题）'}")
         summary = _clip(item.get("summary"))
         if summary:
             lines.append(f"   {summary}")
@@ -145,16 +156,9 @@ def format_items(data: dict, show: int, *, show_links: bool = True) -> str:
         if meta:
             lines.append("   - " + "｜".join(meta))
         _append_links(lines, item, primary_label="详情", show_links=show_links)
-    omitted = max(0, len(items) - visible)
-    if requested < len(items) and requested < MAX_ITEMS_PER_REPLY:
-        lines.append(f"…（接口返回 {len(items)} 条，按请求仅显示前 {visible} 条）")
-        omitted = 0
-    elif requested >= MAX_ITEMS_PER_REPLY and len(items) > visible:
-        lines.append(
-            f"…（最多显示 {MAX_ITEMS_PER_REPLY} 条，另有 {len(items) - visible} 条）"
-        )
-        omitted = 0
-    return _finish(lines, omitted=omitted, show_links=show_links)
+    if requested is not None and requested > visible == limit:
+        lines.append(f"…（单条回复最多显示 {limit} 条）")
+    return _finish(lines, omitted=len(items) - visible, show_links=show_links)
 
 
 def format_hot_topics(data: dict, *, show_links: bool = True) -> str:
