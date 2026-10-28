@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -600,3 +601,39 @@ def format_codex_resets(
     if show_links:
         lines.append("\n日历：https://aihot.news/codex-reset")
     return _finish(lines, omitted=len(events) - visible, show_links=show_links)
+
+
+def iter_reset_notifications(
+    data: dict, *, show_links: bool = True
+) -> Iterator[tuple[str, list[str]]]:
+    """Paginate notifications without discarding event content.
+
+    Each page carries the IDs whose final lines it contains. An event larger
+    than one page is acknowledged only after its last page succeeds.
+    """
+
+    header = (
+        "【重置监控：新增或更新】\n"
+        "AI HOT · Tibo / Codex 重置记录（北京时间）\n"
+        f"上游最近核验：{_beijing_time(data.get('checkedAt'))}\n"
+    )
+    footer = "\n\n" + (ATTR_TEXT if show_links else ATTR_TEXT_NO_LINK)
+    if show_links:
+        footer = "\n日历：https://aihot.news/codex-reset" + footer
+    budget = MAX_MESSAGE_CHARS - len(header) - len(footer)
+    body = ""
+    completed: list[str] = []
+    for event in data.get("events", []):
+        lines: list[str] = []
+        _append_reset_event(lines, codex_reset_view(event), show_links=show_links)
+        for line in "\n".join(lines).split("\n"):
+            # Individual fields are bounded well below the page budget.
+            addition = ("\n" if body else "") + line
+            if len(body) + len(addition) > budget:
+                yield header + body + footer, completed
+                body, completed = "", []
+                addition = line
+            body += addition
+        completed.append(event["id"])
+    if body or completed:
+        yield header + body + footer, completed

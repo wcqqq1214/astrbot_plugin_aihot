@@ -9,7 +9,7 @@ import time
 from datetime import UTC, datetime
 
 from .client import AihotError
-from .formatter import codex_reset_view, format_codex_resets
+from .formatter import codex_reset_view, iter_reset_notifications
 
 RESET_STATE_KV = "aihot_reset_watch"
 STATE_VERSION = 2
@@ -86,7 +86,7 @@ class ResetMonitor:
 
     Each session keeps its own fingerprint baseline, so a delivery failure in
     one session never hides or repeats changes for another.  Changes found in
-    one check are merged into a single message per session.
+    one check are merged into bounded pages per session.
 
     Locking: ``_config_lock`` serialises enable/disable, ``_poll_lock``
     serialises checks, and ``_state_lock`` guards each persisted write.  A
@@ -298,16 +298,15 @@ class ResetMonitor:
             changed.append(event)
             pending[event["id"]] = fingerprint
         if changed:
-            text = format_codex_resets(
+            for text, completed in iter_reset_notifications(
                 {**data, "events": changed},
-                len(changed),
-                notification=True,
                 show_links=self._show_links(),
-            )
-            delivered = await self._send(target, text)
-            if delivered is False:
-                # Keep silent adoptions; changed events retry next check.
+            ):
+                delivered = await self._send(target, text)
+                if delivered is False:
+                    # Keep silent adoptions; incomplete events retry next check.
+                    await self._ack(target, acknowledged)
+                    raise AihotError("No platform accepted the reset notification")
+                acknowledged.update({key: pending[key] for key in completed})
                 await self._ack(target, acknowledged)
-                raise AihotError("No platform accepted the reset notification")
-            acknowledged.update(pending)
         await self._ack(target, acknowledged)

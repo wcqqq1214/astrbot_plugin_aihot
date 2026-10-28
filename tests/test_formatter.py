@@ -14,10 +14,31 @@ from formatter import (
     format_period_index,
     format_period_report,
     format_story,
+    iter_reset_notifications,
 )
 
 
 class FormatterBehaviorTests(unittest.TestCase):
+    def test_oversized_reset_is_acknowledged_only_on_its_final_page(self):
+        event = {
+            "id": "large",
+            "title": "t" * 800,
+            "displayLabel": "l" * 800,
+            "scope": "s" * 800,
+            "presentation": {"scopeLabel": "s" * 800, "productsZh": "p" * 800},
+            "schedule": {"label": "s" * 800},
+            "estimate": {"label": "e" * 800, "reason": "r" * 800},
+            "posts": [{"text": "x" * 800, "url": "u" * 1500} for _ in range(3)],
+            "url": "FINAL-LINK-" + "z" * 1400,
+        }
+        pages = list(iter_reset_notifications({"events": [event]}))
+        self.assertGreater(len(pages), 1)
+        self.assertTrue(all(len(text) <= MAX_MESSAGE_CHARS for text, _ in pages))
+        self.assertTrue(all(not ids for _, ids in pages[:-1]))
+        self.assertEqual(pages[-1][1], ["large"])
+        self.assertIn(event["url"], pages[-1][0])
+        self.assertNotIn("因消息长度", "\n".join(text for text, _ in pages))
+
     def test_reset_uses_qualified_label_and_preserves_unknown_scope(self):
         event = {
             "type": "direct_reset",

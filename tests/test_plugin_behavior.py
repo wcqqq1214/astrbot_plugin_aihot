@@ -704,6 +704,60 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         await self.monitor.poll()
         self.assertIn("new", self.monitor.fingerprints("session"))
 
+    async def test_long_notifications_deliver_every_event_and_retry_unfinished(self):
+        from astrbot_plugin_aihot.formatter import MAX_MESSAGE_CHARS
+
+        await self.monitor.enable("session")
+        self.payload["events"] += [
+            self.event(
+                f"new-{i}",
+                title=f"EVENT-{i}",
+                posts=[{"text": f"SOURCE-{i}-{j}-" + "x" * 750} for j in range(3)],
+            )
+            for i in range(8)
+        ]
+        self.send.side_effect = [True, RuntimeError("second page failed")]
+        with self.assertRaises(RuntimeError):
+            await self.monitor.poll()
+        acknowledged = set(self.monitor.fingerprints("session")) - {"old"}
+        self.assertGreater(len(acknowledged), 0)
+        self.assertLess(len(acknowledged), 8)
+        successful_text = self.send.await_args_list[0].args[1]
+        for key in acknowledged:
+            i = key.removeprefix("new-")
+            self.assertIn(f"SOURCE-{i}-2-", successful_text)
+        self.send.reset_mock(side_effect=True)
+        self.send.return_value = True
+        await self.monitor.poll()
+        retry_text = "\n".join(call.args[1] for call in self.send.await_args_list)
+        for i in range(8):
+            if f"new-{i}" in acknowledged:
+                self.assertNotIn(f"EVENT-{i}", retry_text)
+            else:
+                self.assertIn(f"EVENT-{i}", retry_text)
+                self.assertIn(f"SOURCE-{i}-2-", retry_text)
+        self.assertTrue(
+            all(
+                len(call.args[1]) <= MAX_MESSAGE_CHARS
+                for call in self.send.await_args_list
+            )
+        )
+        self.assertEqual(len(self.monitor.fingerprints("session")), 9)
+        sent = self.send.await_count
+        await self.monitor.poll()
+        self.assertEqual(self.send.await_count, sent)
+
+    async def test_notifications_do_not_drop_events_after_thirty(self):
+        await self.monitor.enable("session")
+        self.payload["events"] += [
+            self.event(str(i), title=f"EVENT-{i}!") for i in range(35)
+        ]
+        await self.monitor.poll()
+        text = "\n".join(call.args[1] for call in self.send.await_args_list)
+        for i in range(35):
+            self.assertIn(f"EVENT-{i}!", text)
+        self.assertEqual(len(self.monitor.fingerprints("session")), 36)
+
     async def test_restore_preserves_baseline_and_reports_changes_while_stopped(self):
         await self.monitor.enable("session")
         await self.monitor.close()
