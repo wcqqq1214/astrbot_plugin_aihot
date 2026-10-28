@@ -95,6 +95,7 @@ git clone https://github.com/wcqqq1214/astrbot_plugin_aihot
 - `push_time`：每日推送时间 `HH:MM`（默认 `08:00`）
 - `push_timezone`：IANA 时区（默认 `Asia/Shanghai`）
 - `push_include_hot`：推送是否附带热点榜（默认 `true`）
+- `image_render`：长回复是否渲染为图片（默认 `false`，即跟随 AstrBot 全局文转图设置）；开启后超过 AstrBot 文转图字数阈值的指令回复会以图片发送，图片中的链接不可点击，主动推送不受影响
 - `show_links`：回复中是否显示详情、原文和原帖链接（默认 `true`）；部分平台（如 QQ 官方机器人）会拦截未报备域名的链接，可关闭后改为只显示不带链接的来源标注
 
 ## 数据流与隐私

@@ -557,7 +557,12 @@ class AihotPlugin(Star):
     async def _run(self, event, coro_factory, formatter):
         """Run an API call with shared user-facing error handling."""
 
-        return event.plain_result(await self._fetch_text(coro_factory, formatter))
+        result = event.plain_result(await self._fetch_text(coro_factory, formatter))
+        use_t2i = getattr(result, "use_t2i", None)
+        if self.config.get("image_render", False) and callable(use_t2i):
+            # AstrBot renders only replies above its t2i_word_threshold.
+            use_t2i(True)
+        return result
 
     async def _fetch_text(self, coro_factory, formatter) -> str:
         """Fetch and render; every failure becomes a short Chinese message."""

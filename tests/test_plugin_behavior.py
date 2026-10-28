@@ -372,6 +372,25 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await plugin._client.close()
 
+    async def test_image_render_marks_command_results_for_t2i(self) -> None:
+        from types import SimpleNamespace
+
+        from astrbot.api.event import MessageEventResult
+
+        async def payload():
+            return {}
+
+        event = SimpleNamespace(
+            plain_result=lambda text: MessageEventResult().message(text)
+        )
+        for enabled, expected in ((True, True), (False, None)):
+            plugin = self.AihotPlugin(SimpleNamespace(), {"image_render": enabled})
+            try:
+                result = await plugin._run(event, payload, lambda data: "text")
+                self.assertEqual(result.use_t2i_, expected)
+            finally:
+                await plugin._client.close()
+
     async def test_handlers_are_registered_on_plugin_module(self) -> None:
         from astrbot.core.star.star_handler import star_handlers_registry
 
