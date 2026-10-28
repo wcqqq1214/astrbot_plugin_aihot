@@ -330,6 +330,15 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
             )
         }
         self.assertTrue({"_aihot_group", "_aihot_bare", "_aihot_push"} <= names)
+        self.assertTrue(
+            {
+                "_aihot_weekly",
+                "_aihot_weeklies",
+                "_aihot_monthly",
+                "_aihot_monthlies",
+            }
+            <= names
+        )
 
 
 async def _return_none():

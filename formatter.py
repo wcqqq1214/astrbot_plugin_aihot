@@ -17,6 +17,7 @@ MAX_DAILY_FLASHES = 20
 MAX_DAILIES_INDEX_ENTRIES = 180
 MAX_STORY_REPORTS = 10
 MAX_FIELD_CHARS = 800
+MAX_PERIOD_SUMMARY_CHARS = 200
 MAX_LINK_CHARS = 1_500
 MAX_RESET_EVENTS = 30
 MAX_RESET_POSTS = 3
@@ -91,8 +92,18 @@ def _append_links(
         lines.append(f"{indent}- 原文: {original}")
 
 
-def _append_daily_item(lines: list[str], item: dict, *, show_links: bool) -> None:
+def _append_daily_item(
+    lines: list[str],
+    item: dict,
+    *,
+    show_links: bool,
+    summary_chars: int | None = None,
+) -> None:
     lines.append(f"- {_clip(item.get('title')) or '（无标题）'}")
+    if summary_chars:
+        summary = _clip(item.get("summary"), summary_chars)
+        if summary:
+            lines.append(f"   {summary}")
     meta: list[str] = []
     source = _source_name(item)
     if source:
@@ -257,6 +268,65 @@ def format_dailies_index(data: dict, *, show_links: bool = True) -> str:
         lead = _clip(entry.get("leadTitle"))
         lines.append(f"· {date} {lead}".rstrip())
     return _finish(lines, omitted=max(0, len(entries) - visible), show_links=show_links)
+
+
+def format_period_report(
+    data: dict, *, kind: str, period_key: str, show_links: bool = True
+) -> str:
+    """Render a weekly or monthly report (headline, overview, sections)."""
+
+    report = _dict(data.get("report"))
+    if not report:
+        return f"AI HOT：暂无可用的{kind}。"
+    period = _clip(report.get(period_key), 40)
+    start = _clip(report.get("periodStart"), 40)
+    end = _clip(report.get("periodEnd"), 40)
+    span = f"（{start} 至 {end}）" if start and end else ""
+    lines = [f"AI HOT {kind} {period}{span}".rstrip()]
+    for value in (report.get("headline"), report.get("overview")):
+        text = _clip(value)
+        if text:
+            lines.append(text)
+    sections = _dicts(report.get("sections"))
+    section_visible = min(MAX_DAILY_SECTIONS, len(sections))
+    for section in sections[:section_visible]:
+        lines.append("")
+        lines.append(f"【{_clip(section.get('label'), 100) or '要闻'}】")
+        summary = _clip(section.get("summary"))
+        if summary:
+            lines.append(summary)
+        section_items = _dicts(section.get("items"))
+        item_visible = min(MAX_DAILY_ITEMS_PER_SECTION, len(section_items))
+        for item in section_items[:item_visible]:
+            _append_daily_item(
+                lines,
+                item,
+                show_links=show_links,
+                summary_chars=MAX_PERIOD_SUMMARY_CHARS,
+            )
+        if len(section_items) > item_visible:
+            lines.append(f"…（本节另有 {len(section_items) - item_visible} 条省略）")
+    lines.append("")
+    _append_links(lines, report, indent="", primary_label=kind, show_links=show_links)
+    return _finish(
+        lines, omitted=len(sections) - section_visible, show_links=show_links
+    )
+
+
+def format_period_index(
+    data: dict, *, kind: str, period_key: str, show_links: bool = True
+) -> str:
+    """Render a weekly or monthly index, newest first."""
+
+    entries = _dicts(data.get("items"))
+    if not entries:
+        return f"AI HOT：暂无{kind}索引。"
+    visible = min(MAX_DAILIES_INDEX_ENTRIES, len(entries))
+    lines = [f"AI HOT {kind}索引"]
+    for entry in entries[:visible]:
+        period = _clip(entry.get(period_key), 40)
+        lines.append(f"· {period} {_clip(entry.get('headline'))}".rstrip())
+    return _finish(lines, omitted=len(entries) - visible, show_links=show_links)
 
 
 def format_story(data: dict, *, show_links: bool = True) -> str:

@@ -96,6 +96,45 @@ class AihotClientBehaviorTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await api.close()
 
+    async def test_weekly_and_monthly_paths_are_validated(self) -> None:
+        paths = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            paths.append(str(request.url).removeprefix(client.BASE_URL))
+            return httpx.Response(200, json={"report": {}}, request=request)
+
+        api = await self._client(handler)
+        try:
+            await api.get_latest_weekly()
+            await api.get_weekly("2026-w39")
+            await api.get_weeklies(limit=5)
+            await api.get_latest_monthly()
+            await api.get_monthly("2026-09")
+            await api.get_monthlies(limit=60)
+            for call in (
+                lambda: api.get_weekly("2026-39"),
+                lambda: api.get_weekly("2026-W54"),
+                lambda: api.get_monthly("2026-13"),
+                lambda: api.get_monthly("2026-9"),
+                lambda: api.get_weeklies(limit=61),
+                lambda: api.get_monthlies(limit=0),
+            ):
+                with self.assertRaises(ValueError):
+                    await call()
+        finally:
+            await api.close()
+        self.assertEqual(
+            paths,
+            [
+                "/api/v1/weeklies/latest",
+                "/api/v1/weeklies/2026-W39",
+                "/api/v1/weeklies?limit=5",
+                "/api/v1/monthlies/latest",
+                "/api/v1/monthlies/2026-09",
+                "/api/v1/monthlies?limit=60",
+            ],
+        )
+
     @staticmethod
     def _age_cache(api: client.AihotClient, seconds: float) -> None:
         for entry in api._cache.values():

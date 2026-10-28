@@ -58,6 +58,8 @@ VALID_CATEGORIES = (
 MAX_PUBLIC_ID_CHARS = 128
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_WEEK_RE = re.compile(r"^\d{4}-W(0[1-9]|[1-4]\d|5[0-3])$")
+_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 _S_MAXAGE_RE = re.compile(r"(?:^|,)\s*s-maxage\s*=\s*\"?(\d+)\"?", re.IGNORECASE)
 _STALE_IF_ERROR_RE = re.compile(
     r"(?:^|,)\s*stale-if-error\s*=\s*\"?(\d+)\"?", re.IGNORECASE
@@ -604,3 +606,45 @@ class AihotClient:
         except ValueError as exc:
             raise ValueError("日期无效，请使用 YYYY-MM-DD") from exc
         return await self._get(f"/api/v1/dailies/{day}")
+
+    # ------------------------------------------------------ weeklies/monthlies
+
+    async def get_weeklies(self, limit: int = 12) -> dict:
+        """Index of weekly reports, newest first."""
+
+        if not 1 <= limit <= 60:
+            raise ValueError("数量需在 1–60 之间")
+        return await self._get("/api/v1/weeklies", params={"limit": limit})
+
+    async def get_latest_weekly(self) -> dict:
+        """Most recent weekly report."""
+
+        return await self._get("/api/v1/weeklies/latest")
+
+    async def get_weekly(self, week: str) -> dict:
+        """Fetch a weekly report by ISO week, e.g. ``2026-W39``."""
+
+        week = week.strip().upper()
+        if not _WEEK_RE.fullmatch(week):
+            raise ValueError("周格式应为 YYYY-Www，例如 2026-W39")
+        return await self._get(f"/api/v1/weeklies/{week}")
+
+    async def get_monthlies(self, limit: int = 12) -> dict:
+        """Index of monthly reports, newest first."""
+
+        if not 1 <= limit <= 60:
+            raise ValueError("数量需在 1–60 之间")
+        return await self._get("/api/v1/monthlies", params={"limit": limit})
+
+    async def get_latest_monthly(self) -> dict:
+        """Most recent monthly report."""
+
+        return await self._get("/api/v1/monthlies/latest")
+
+    async def get_monthly(self, month: str) -> dict:
+        """Fetch a monthly report, e.g. ``2026-09``."""
+
+        month = month.strip()
+        if not _MONTH_RE.fullmatch(month):
+            raise ValueError("月份格式应为 YYYY-MM，例如 2026-09")
+        return await self._get(f"/api/v1/monthlies/{month}")

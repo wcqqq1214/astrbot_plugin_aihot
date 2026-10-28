@@ -11,6 +11,8 @@ from formatter import (
     format_hot_topics,
     format_items,
     format_latest_codex_reset,
+    format_period_index,
+    format_period_report,
     format_story,
 )
 
@@ -368,6 +370,53 @@ class FormatterBehaviorTests(unittest.TestCase):
         self.assertIn("t（2026-10-28 07:15）", story)
         dated = format_daily({"report": {"flashes": [{"date": "2026-10-27"}]}})
         self.assertIn("时间：2026-10-27", dated)
+
+    def test_weekly_report_and_index_render_api_shape(self) -> None:
+        data = {
+            "schemaVersion": 1,
+            "report": {
+                "week": "2026-W43",
+                "periodStart": "2026-10-19",
+                "periodEnd": "2026-10-25",
+                "headline": "Headline",
+                "overview": "Overview",
+                "links": {"aihot": "https://aihot.news/weekly/2026-W43"},
+                "sections": [
+                    {
+                        "label": "模型",
+                        "summary": None,
+                        "items": [
+                            {
+                                "title": "Item",
+                                "summary": "Item summary",
+                                "source": {"name": "OpenAI"},
+                                "links": {
+                                    "aihot": "https://aihot.news/items/1",
+                                    "original": "https://openai.com/x",
+                                },
+                                "publishedAt": "2026-10-23T10:00:00.000Z",
+                            }
+                        ],
+                    }
+                ],
+            },
+        }
+        text = format_period_report(data, kind="周报", period_key="week")
+        lines = text.split("\n")
+        self.assertEqual(lines[0], "AI HOT 周报 2026-W43（2026-10-19 至 2026-10-25）")
+        self.assertEqual(lines[lines.index("- Item") + 1], "   Item summary")
+        self.assertIn("时间：2026-10-23 18:00", text)
+        self.assertIn("- 周报: https://aihot.news/weekly/2026-W43", text)
+        self.assertIn(
+            "AI HOT：暂无可用的月报。",
+            format_period_report({}, kind="月报", period_key="month"),
+        )
+        index = format_period_index(
+            {"items": [{"month": "2026-09", "headline": "September"}]},
+            kind="月报",
+            period_key="month",
+        )
+        self.assertIn("· 2026-09 September", index)
 
 
 if __name__ == "__main__":

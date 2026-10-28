@@ -30,6 +30,8 @@ from .formatter import (
     format_hot_topics,
     format_items,
     format_latest_codex_reset,
+    format_period_index,
+    format_period_report,
     format_story,
 )
 from .reset_monitor import POLL_SECONDS, ResetMonitor
@@ -74,6 +76,10 @@ def _help_text() -> str:
         "· /aihot hot 热点榜\n"
         "· /aihot daily [YYYY-MM-DD] 日报\n"
         "· /aihot dailies [数量] 日报索引\n"
+        "· /aihot weekly [YYYY-Www] 周报\n"
+        "· /aihot weeklies [数量] 周报索引\n"
+        "· /aihot monthly [YYYY-MM] 月报\n"
+        "· /aihot monthlies [数量] 月报索引\n"
         "· /aihot story <publicId> 事件详情\n"
         "· /aihot search <关键词> 关键词搜索\n"
         "· /aihot reset 最新 Codex 重置/发卡状态\n"
@@ -142,6 +148,46 @@ class AihotPlugin(Star):
             event,
             lambda: self._client.get_dailies(limit=limit),
             self._renderer(format_dailies_index),
+        )
+
+    @_aihot_group.command("weekly")
+    async def _aihot_weekly(self, event: AstrMessageEvent, week: str = ""):
+        return await self._run(
+            event,
+            lambda: (
+                self._client.get_weekly(week)
+                if week
+                else self._client.get_latest_weekly()
+            ),
+            self._renderer(format_period_report, kind="周报", period_key="week"),
+        )
+
+    @_aihot_group.command("weeklies")
+    async def _aihot_weeklies(self, event: AstrMessageEvent, limit: int = 12):
+        return await self._run(
+            event,
+            lambda: self._client.get_weeklies(limit=limit),
+            self._renderer(format_period_index, kind="周报", period_key="week"),
+        )
+
+    @_aihot_group.command("monthly")
+    async def _aihot_monthly(self, event: AstrMessageEvent, month: str = ""):
+        return await self._run(
+            event,
+            lambda: (
+                self._client.get_monthly(month)
+                if month
+                else self._client.get_latest_monthly()
+            ),
+            self._renderer(format_period_report, kind="月报", period_key="month"),
+        )
+
+    @_aihot_group.command("monthlies")
+    async def _aihot_monthlies(self, event: AstrMessageEvent, limit: int = 12):
+        return await self._run(
+            event,
+            lambda: self._client.get_monthlies(limit=limit),
+            self._renderer(format_period_index, kind="月报", period_key="month"),
         )
 
     @_aihot_group.command("story")
@@ -470,10 +516,12 @@ class AihotPlugin(Star):
     def _show_links(self) -> bool:
         return bool(self.config.get("show_links", True))
 
-    def _renderer(self, func, *args):
+    def _renderer(self, func, *args, **kwargs):
         """Bind display options from config to one formatter."""
 
-        return lambda data: func(data, *args, show_links=self._show_links())
+        return lambda data: func(
+            data, *args, **kwargs, show_links=self._show_links()
+        )
 
     @staticmethod
     def _proactive_note(event) -> str:

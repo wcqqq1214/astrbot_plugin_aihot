@@ -16,6 +16,7 @@
 - 当前热点榜：`GET /api/v1/hot-topics`
 - 最新/指定日期日报：`GET /api/v1/dailies/latest`、`GET /api/v1/dailies/{date}`
 - 日报索引：`GET /api/v1/dailies?limit=...`
+- 周报与月报：`GET /api/v1/weeklies/latest`、`/weeklies/{YYYY-Www}`、`/monthlies/latest`、`/monthlies/{YYYY-MM}`，以及对应索引
 - 事件详情：`GET /api/v1/stories/{publicId}`，按 API 返回顺序展示最近时间线
 - 最新 Codex 重置：`GET /api/v1/codex-resets`，按来源区分额度重置、发重置卡或形式未明确，展示适用范围、预计生效时间和当前状态，附北京时间、中文译文和原帖
 - 实验性重置监控：每 10 分钟检查新增或实质更新（`GET /api/v1/codex-resets/recent`），管理员在目标会话开启
@@ -33,6 +34,10 @@
 | `/aihot hot` | 当前热点榜 |
 | `/aihot daily [YYYY-MM-DD]` | 最新一期或指定日期日报 |
 | `/aihot dailies [数量]` | 日报索引（1–180） |
+| `/aihot weekly [YYYY-Www]` | 最新一期或指定周的周报，例如 `2026-W43` |
+| `/aihot weeklies [数量]` | 周报索引（1–60） |
+| `/aihot monthly [YYYY-MM]` | 最新一期或指定月份的月报 |
+| `/aihot monthlies [数量]` | 月报索引（1–60） |
 | `/aihot story <publicId>` | 事件详情与最近时间线 |
 | `/aihot search <关键词>` | 关键词搜索（2–200 字） |
 | `/aihot reset` | 最新一次 Codex 重置/发卡事件及当前状态 |
@@ -68,7 +73,7 @@ AI HOT 动态
 数据来源：AI HOT（https://aihot.news/）
 ```
 
-日报、索引和时间线会尽量展示 API 返回的完整范围；达到单条消息安全上限时会明确提示省略数量。所有输出都保留产品级来源标注，链接字段按 API 实际返回展示，不假定每条记录同时提供 AI HOT 与第三方链接。
+日报、周报、月报、索引和时间线会尽量展示 API 返回的完整范围；达到单条消息安全上限时会明确提示省略数量。所有输出都保留产品级来源标注，链接字段按 API 实际返回展示，不假定每条记录同时提供 AI HOT 与第三方链接。
 
 ## 安装
 
