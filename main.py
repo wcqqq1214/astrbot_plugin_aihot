@@ -20,7 +20,7 @@ from astrbot.api.event.filter import CustomFilter, PermissionType
 from astrbot.api.star import Context, Star
 from astrbot.core.star.filter.command import GreedyStr
 
-from .client import AihotAPIError, AihotClient, AihotError
+from .client import AihotAPIError, AihotClient, AihotDataError, AihotError
 from .formatter import (
     ATTR_TEXT,
     format_dailies_index,
@@ -448,9 +448,21 @@ class AihotPlugin(Star):
             return f"AI HOT 正在限流，请约 {math.ceil(remaining)} 秒后再试。"
         return "AI HOT 响应超时，请稍后再试。"
 
-    @staticmethod
-    def _error_text(exc: AihotError) -> str:
+    def _error_text(self, exc: AihotError) -> str:
+        """Map a client error to a short Chinese reply; details go to the log."""
+
+        self.logger.warning("AI HOT request failed: %s", exc)
         if isinstance(exc, AihotAPIError):
-            suffix = f"（requestId: {exc.request_id}）" if exc.request_id else ""
-            return f"AI HOT 接口返回错误：{exc.code}{suffix}"
-        return f"AI HOT 获取数据失败：{exc}"
+            suffix = f"（requestId：{exc.request_id}）" if exc.request_id else ""
+            if exc.status == 404:
+                text = "AI HOT 未找到对应内容，请检查 ID 或日期。"
+            elif exc.status == 429:
+                text = self._busy_text().replace("响应超时", "请求过于频繁")
+            elif exc.status >= 500:
+                text = "AI HOT 服务暂时不可用，请稍后再试。"
+            else:
+                text = f"AI HOT 未接受这次请求（{exc.code}），请检查参数。"
+            return text + suffix
+        if isinstance(exc, AihotDataError):
+            return "AI HOT 返回的数据格式异常，暂时无法展示。"
+        return "AI HOT 暂时无法访问，请稍后再试。"

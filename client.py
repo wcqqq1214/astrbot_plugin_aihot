@@ -77,6 +77,10 @@ class AihotError(Exception):
     """Base error for AI HOT API failures."""
 
 
+class AihotDataError(AihotError):
+    """The API answered with a payload this client cannot use."""
+
+
 class AihotNotModified(AihotError):
     """The server returned 304 but no cached copy is available."""
 
@@ -177,7 +181,7 @@ def _validate_reset_snapshot(data: dict) -> dict:
         )
         or len({event["id"] for event in events}) != len(events)
     ):
-        raise AihotError("AI HOT returned an invalid Codex reset snapshot")
+        raise AihotDataError("AI HOT returned an invalid Codex reset snapshot")
     return data
 
 
@@ -397,9 +401,11 @@ class AihotClient:
                 try:
                     data = response.json()
                 except (TypeError, ValueError) as exc:
-                    raise AihotError(f"AI HOT returned invalid JSON for {url}") from exc
+                    raise AihotDataError(
+                        f"AI HOT returned invalid JSON for {url}"
+                    ) from exc
                 if not isinstance(data, dict):
-                    raise AihotError(
+                    raise AihotDataError(
                         f"AI HOT returned a non-object JSON payload for {url}"
                     )
                 # Record completion only after the body has been parsed and is
@@ -498,17 +504,17 @@ class AihotClient:
         """List recent items (selected set or the last-7-day public pool)."""
 
         if mode not in VALID_MODES:
-            raise ValueError(f"mode must be one of: {', '.join(VALID_MODES)}")
+            raise ValueError(f"mode 仅支持：{', '.join(VALID_MODES)}")
         if window not in VALID_WINDOWS:
-            raise ValueError(f"window must be one of: {', '.join(VALID_WINDOWS)}")
+            raise ValueError(f"window 仅支持：{', '.join(VALID_WINDOWS)}")
         if by not in VALID_BY:
-            raise ValueError(f"by must be one of: {', '.join(VALID_BY)}")
+            raise ValueError(f"by 仅支持：{', '.join(VALID_BY)}")
         if category is not None and category not in VALID_CATEGORIES:
-            raise ValueError(f"category must be one of: {', '.join(VALID_CATEGORIES)}")
+            raise ValueError(f"分类仅支持：{', '.join(VALID_CATEGORIES)}")
         if q is not None and not (2 <= len(q.strip()) <= 200):
-            raise ValueError("q must be 2-200 characters")
+            raise ValueError("关键词需为 2–200 个字符")
         if not 1 <= limit <= 100:
-            raise ValueError("limit must be 1-100")
+            raise ValueError("数量需在 1–100 之间")
 
         params: dict[str, Any] = {
             "mode": mode,
@@ -556,13 +562,11 @@ class AihotClient:
 
         public_id = (public_id or "").strip()
         if not public_id:
-            raise ValueError("public_id is required")
+            raise ValueError("请提供事件 ID")
         if len(public_id) > MAX_PUBLIC_ID_CHARS:
-            raise ValueError(
-                f"public_id must be at most {MAX_PUBLIC_ID_CHARS} characters"
-            )
+            raise ValueError(f"事件 ID 最多 {MAX_PUBLIC_ID_CHARS} 个字符")
         if public_id in (".", ".."):
-            raise ValueError("public_id is invalid")
+            raise ValueError("事件 ID 无效")
         # Encode as one opaque path segment so user input cannot add path
         # segments, dot segments or query parameters to the request.
         return await self._get(f"/api/v1/stories/{quote(public_id, safe='')}")
@@ -573,7 +577,7 @@ class AihotClient:
         """Date index of past daily reports, newest first."""
 
         if not 1 <= limit <= 180:
-            raise ValueError("limit must be 1-180")
+            raise ValueError("数量需在 1–180 之间")
         return await self._get("/api/v1/dailies", params={"limit": limit})
 
     async def get_latest_daily(self) -> dict:
@@ -585,9 +589,9 @@ class AihotClient:
         """Fetch a daily report by ISO date."""
 
         if not _DATE_RE.fullmatch(day):
-            raise ValueError("date must be YYYY-MM-DD")
+            raise ValueError("日期格式应为 YYYY-MM-DD")
         try:
             datetime.fromisoformat(day).date()
         except ValueError as exc:
-            raise ValueError("date must be a valid YYYY-MM-DD date") from exc
+            raise ValueError("日期无效，请使用 YYYY-MM-DD") from exc
         return await self._get(f"/api/v1/dailies/{day}")

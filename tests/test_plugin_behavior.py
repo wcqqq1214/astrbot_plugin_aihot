@@ -167,6 +167,44 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await plugin._client.close()
 
+    async def test_errors_are_reported_in_chinese_without_internal_details(self):
+        from types import SimpleNamespace
+
+        from astrbot_plugin_aihot.client import (
+            AihotAPIError,
+            AihotDataError,
+            AihotError,
+        )
+
+        plugin = self.AihotPlugin(SimpleNamespace(), {})
+        event = SimpleNamespace(plain_result=lambda text: text)
+
+        async def fail(exc):
+            raise exc
+
+        try:
+            cases = [
+                (AihotAPIError(404, "not_found", request_id="r1"), "未找到"),
+                (AihotAPIError(429, "rate_limited"), "请求过于频繁"),
+                (AihotAPIError(503, "unavailable"), "暂时不可用"),
+                (AihotAPIError(400, "invalid_query"), "invalid_query"),
+                (AihotDataError("bad JSON for https://x"), "数据格式异常"),
+                (AihotError("Network error while requesting https://x"), "无法访问"),
+            ]
+            for exc, expected in cases:
+                with self.subTest(exc=exc):
+                    text = await plugin._run(event, lambda exc=exc: fail(exc), str)
+                    self.assertIn(expected, text)
+                    self.assertNotIn("https://", text)
+            self.assertIn(
+                "requestId：r1",
+                await plugin._run(event, lambda: fail(cases[0][0]), str),
+            )
+            text = await plugin._aihot_items(event, 0)
+            self.assertIn("数量需在 1–100 之间", text)
+        finally:
+            await plugin._client.close()
+
     async def test_handlers_are_registered_on_plugin_module(self) -> None:
         from astrbot.core.star.star_handler import star_handlers_registry
 
