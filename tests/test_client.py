@@ -95,6 +95,35 @@ class AihotClientBehaviorTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await api.close()
 
+    async def test_search_pressure_cannot_evict_reset_read_limits(self):
+        paths = []
+
+        def handler(request):
+            paths.append(request.url.path)
+            return httpx.Response(
+                200, json={"schemaVersion": 1, "events": [], "items": []}
+            )
+
+        api = await self._client(handler)
+        try:
+            await api.get_codex_resets()
+            await api.get_recent_codex_resets()
+            self._age_cache(api, 128)
+            for i in range(client.MAX_CACHE_ENTRIES + 5):
+                await api.get_items(q=f"query-{i}")
+            await api.get_codex_resets()
+            await api.get_recent_codex_resets()
+            self.assertEqual(paths.count("/api/v1/codex-resets"), 1)
+            self.assertEqual(paths.count("/api/v1/codex-resets/recent"), 1)
+            self.assertEqual(len(api._cache), client.MAX_CACHE_ENTRIES)
+            self._age_cache(api, 601)
+            await api.get_items(q="after-window")
+            await api.get_codex_resets()
+            self.assertEqual(paths.count("/api/v1/codex-resets"), 2)
+            self.assertLessEqual(len(api._cache), client.MAX_CACHE_ENTRIES)
+        finally:
+            await api.close()
+
     async def test_weekly_and_monthly_paths_are_validated(self) -> None:
         paths = []
 

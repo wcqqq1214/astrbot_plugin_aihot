@@ -332,9 +332,19 @@ class AihotClient:
             u for u, e in self._cache.items() if not self._can_use_stale(e, now)
         ]:
             self._cache.pop(url, None)
-        while len(self._cache) > MAX_CACHE_ENTRIES:
-            oldest_url = min(self._cache, key=lambda key: self._cache[key]["at"])
-            self._cache.pop(oldest_url, None)
+        # The two reset responses also enforce a minimum read interval. Keep
+        # them until that interval ends; ordinary searches cannot evict them
+        # and force an early re-read. They count toward the same cache bound.
+        evictable = sorted(
+            (
+                url
+                for url, entry in self._cache.items()
+                if now - entry["at"] >= self._freshness_floor(url)
+            ),
+            key=lambda url: self._cache[url]["at"],
+        )
+        for url in evictable[: max(0, len(self._cache) - MAX_CACHE_ENTRIES)]:
+            self._cache.pop(url, None)
 
     def _stale_result(
         self,
