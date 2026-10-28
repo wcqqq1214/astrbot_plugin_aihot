@@ -94,6 +94,8 @@ def _source_view(event: dict) -> dict:
 
 
 def _timestamp(value: str) -> datetime | None:
+    if not isinstance(value, str):
+        return None
     try:
         moment = datetime.fromisoformat(value)
         return moment if moment.tzinfo is not None else None
@@ -211,6 +213,8 @@ class ResetMonitor:
         self._send = send
         self._logger = logger
         self.state: dict | None = None
+        # A renewed subscription must never accept an old poll's delivery or ack.
+        self._generations: dict[str, object] = {}
         self._config_lock = asyncio.Lock()
         self._poll_lock = asyncio.Lock()
         self._state_lock = asyncio.Lock()
@@ -242,6 +246,7 @@ class ResetMonitor:
         if state is not raw:
             await self._save_state(RESET_STATE_KV, state)
         self.state = state
+        self._generations = {target: object() for target in self.targets}
         self._start()
 
     def _start(self) -> None:
@@ -271,6 +276,7 @@ class ResetMonitor:
                 state = {"version": STATE_VERSION, "subscriptions": subscriptions}
                 await self._save_state(RESET_STATE_KV, state)
                 self.state = state
+                self._generations[target] = object()
             if self._last_full_sync is None:
                 self._last_full_sync = self._clock()
             self._start()
@@ -282,16 +288,20 @@ class ResetMonitor:
         async with self._config_lock:
             if target is not None and target not in self.targets:
                 return False
-            remaining = {
-                key: value
-                for key, value in (self.state or {}).get("subscriptions", {}).items()
-                if target is not None and key != target
-            }
-            if not remaining:
+            if target is None or self.targets == [target]:
                 # Cancelling the loop interrupts any check that is waiting on
                 # the network or a delivery, so disabling returns promptly.
                 await self.close()
             async with self._state_lock:
+                # Read after acquiring the lock so another session's recent ack
+                # is not overwritten by a stale pre-lock snapshot.
+                remaining = {
+                    key: value
+                    for key, value in (self.state or {})
+                    .get("subscriptions", {})
+                    .items()
+                    if target is not None and key != target
+                }
                 if remaining:
                     state = {"version": STATE_VERSION, "subscriptions": remaining}
                     await self._save_state(RESET_STATE_KV, state)
@@ -299,6 +309,10 @@ class ResetMonitor:
                 else:
                     await self._delete_state(RESET_STATE_KV)
                     self.state = None
+                if target is None:
+                    self._generations.clear()
+                else:
+                    self._generations.pop(target, None)
             return True
 
     async def close(self) -> None:
@@ -308,13 +322,17 @@ class ResetMonitor:
             await asyncio.gather(task, return_exceptions=True)
 
     async def _ack(
-        self, target: str, fingerprints: dict[str, str], source_views: dict
+        self,
+        target: str,
+        generation: object,
+        fingerprints: dict[str, str],
+        source_views: dict,
     ) -> bool:
         """Persist one session's baseline if it is still subscribed."""
 
         async with self._state_lock:
             subscriptions = (self.state or {}).get("subscriptions", {})
-            if target not in subscriptions:
+            if self._generations.get(target) is not generation:
                 return False
             subscription = {
                 "fingerprints": dict(fingerprints),
@@ -363,6 +381,7 @@ class ResetMonitor:
     async def _poll(self, full: bool | None) -> None:
         if not self.targets:
             return
+        subscriptions = list(self._generations.items())
         if full is None:
             full = self._full_sync_due()
         if full:
@@ -371,9 +390,9 @@ class ResetMonitor:
         else:
             data = await self.client.get_recent_codex_resets()
         failures: list[BaseException] = []
-        for target in self.targets:
+        for target, generation in subscriptions:
             try:
-                await self._deliver(target, data, full)
+                await self._deliver(target, generation, data, full)
             except Exception as exc:  # noqa: BLE001 - other sessions still get theirs
                 self._logger.warning(
                     "AI HOT reset notification to %s failed: %s", target, exc
@@ -382,7 +401,11 @@ class ResetMonitor:
         if failures:
             raise failures[0]
 
-    async def _deliver(self, target: str, data: dict, full: bool) -> None:
+    async def _deliver(
+        self, target: str, generation: object, data: dict, full: bool
+    ) -> None:
+        if self._generations.get(target) is not generation:
+            return
         previous = self.fingerprints(target)
         previous_views = (
             (self.state or {})
@@ -433,14 +456,21 @@ class ResetMonitor:
                 {**data, "events": changed},
                 show_links=self._show_links(),
             ):
+                if self._generations.get(target) is not generation:
+                    return
                 delivered = await self._send(target, text)
                 if delivered is False:
                     # Keep silent adoptions; incomplete events retry next check.
-                    await self._ack(target, acknowledged, acknowledged_views)
+                    await self._ack(
+                        target, generation, acknowledged, acknowledged_views
+                    )
                     raise AihotError("No platform accepted the reset notification")
                 acknowledged.update({key: pending[key] for key in completed})
                 acknowledged_views.update(
                     {key: pending_views[key] for key in completed}
                 )
-                await self._ack(target, acknowledged, acknowledged_views)
-        await self._ack(target, acknowledged, acknowledged_views)
+                if not await self._ack(
+                    target, generation, acknowledged, acknowledged_views
+                ):
+                    return
+        await self._ack(target, generation, acknowledged, acknowledged_views)

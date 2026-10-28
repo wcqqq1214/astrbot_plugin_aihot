@@ -946,6 +946,80 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.stored, {})
         self.assertIsNone(self.monitor.state)
 
+    async def test_unsubscribe_skips_a_session_waiting_behind_another_send(self):
+        import asyncio
+
+        await self.monitor.enable("a")
+        await self.monitor.enable("b")
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def send(target, text):
+            if target == "a":
+                entered.set()
+                await release.wait()
+            return True
+
+        self.send.side_effect = send
+        self.payload["events"].append(self.event("new", title="New event"))
+        poll = asyncio.create_task(self.monitor.poll())
+        await asyncio.wait_for(entered.wait(), 1)
+        await self.monitor.disable("b")
+        release.set()
+        await poll
+        self.assertEqual([call.args[0] for call in self.send.await_args_list], ["a"])
+
+    async def test_renewed_subscription_rejects_an_inflight_ack(self):
+        import asyncio
+
+        await self.monitor.enable("a")
+        await self.monitor.enable("b")
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def send(target, text):
+            if target == "a":
+                entered.set()
+                await release.wait()
+            return True
+
+        self.send.side_effect = send
+        self.payload["events"].append(self.event("new", title="Before renewal"))
+        poll = asyncio.create_task(self.monitor.poll())
+        await asyncio.wait_for(entered.wait(), 1)
+        await self.monitor.disable("a")
+        self.payload["events"][-1]["title"] = "After renewal"
+        await self.monitor.enable("a")
+        baseline = self.copy(self.stored_subscriptions()["a"])
+        release.set()
+        await poll
+        self.assertEqual(self.stored_subscriptions()["a"], baseline)
+        await self.monitor.poll()
+        self.assertEqual(
+            [call.args[0] for call in self.send.await_args_list].count("a"), 1
+        )
+
+    async def test_new_subscription_does_not_receive_a_poll_started_before_enable(self):
+        import asyncio
+
+        await self.monitor.enable("a")
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def fetch():
+            data = self.copy(self.payload)
+            entered.set()
+            await release.wait()
+            return data
+
+        self.client.get_recent_codex_resets.side_effect = fetch
+        poll = asyncio.create_task(self.monitor.poll(full=False))
+        await asyncio.wait_for(entered.wait(), 1)
+        self.payload["events"][0]["title"] = "Newer baseline"
+        await self.monitor.enable("b")
+        baseline = self.copy(self.stored_subscriptions()["b"])
+        release.set()
+        await poll
+        self.send.assert_not_awaited()
+        self.assertEqual(self.stored_subscriptions()["b"], baseline)
+
     async def test_concurrent_polls_do_not_duplicate_and_close_cancels_loop(self):
         import asyncio
 
