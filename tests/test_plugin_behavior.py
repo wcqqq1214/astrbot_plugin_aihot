@@ -881,6 +881,52 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         await self.monitor.poll(full=True)
         self.send.assert_not_awaited()
 
+    async def test_version_two_fingerprints_gain_source_hashes_without_replay(self):
+        from astrbot_plugin_aihot.reset_monitor import RESET_STATE_KV, _fingerprint
+
+        self.payload["events"][0]["posts"] = [
+            {"publishedAt": "2026-10-18T00:00:00+08:00", "text": "Old source"}
+        ]
+        self.stored[RESET_STATE_KV] = {
+            "version": 2,
+            "subscriptions": {
+                "session": {
+                    "fingerprints": {"old": _fingerprint(self.payload["events"][0])}
+                }
+            },
+        }
+        await self.monitor.restore()
+        await self.monitor.poll()
+        self.payload["events"][0]["posts"] = []
+        self.payload["historyFrom"] = "2026-10-21T00:00:00+08:00"
+        await self.monitor.poll(full=False)
+        self.send.assert_not_awaited()
+        self.assertIn("old", self.stored_subscriptions()["session"]["source_views"])
+
+    async def test_unsubscribe_keeps_another_sessions_concurrent_ack(self):
+        import asyncio
+
+        await self.monitor.enable("a")
+        await self.monitor.enable("b")
+        original_save = self.monitor._save_state
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def save(key, state):
+            entered.set()
+            await release.wait()
+            await original_save(key, state)
+
+        self.monitor._save_state = save
+        self.payload["events"].append(self.event("new"))
+        poll = asyncio.create_task(self.monitor.poll())
+        await asyncio.wait_for(entered.wait(), 1)
+        disable = asyncio.create_task(self.monitor.disable("b"))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(poll, disable)
+        self.assertEqual(self.monitor.targets, ["a"])
+        self.assertIn("new", self.monitor.fingerprints("a"))
+
     async def test_restored_monitor_reconciles_with_a_full_snapshot_first(self):
         await self.monitor.enable("session")
         await self.monitor.close()
