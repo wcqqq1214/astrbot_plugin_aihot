@@ -320,6 +320,42 @@ class AihotPlugin(Star):
             "首次开启不推送历史记录，仅保存一个目标会话。" + self._proactive_note(event)
         )
 
+    # ------------------------------------------------------------ LLM tools
+    # Tool results are returned to the model, which summarises them for the
+    # user; the same renderers keep attribution and length bounds.
+
+    @filter.llm_tool(name="aihot_search_news")
+    async def _llm_search_news(self, event: AstrMessageEvent, query: str) -> str:
+        """搜索 AI HOT 最近 7 天的 AI 行业动态。用户询问某家 AI 公司、模型、产品或技术话题的最新消息时调用。
+
+        Args:
+            query(string): 搜索关键词，2–200 个字符，例如公司名、模型名或话题
+        """
+
+        show = self._show_limit()
+        return await self._fetch_text(
+            lambda: self._client.get_items(q=query, mode="all", limit=show),
+            lambda data: format_items(
+                data, show, title=f"搜索“{query}”", show_links=self._show_links()
+            ),
+        )
+
+    @filter.llm_tool(name="aihot_latest_daily")
+    async def _llm_latest_daily(self, event: AstrMessageEvent) -> str:
+        """获取 AI HOT 最新一期 AI 日报。用户想了解今天或最近的 AI 行业要闻时调用。"""
+
+        return await self._fetch_text(
+            self._client.get_latest_daily, self._renderer(format_daily)
+        )
+
+    @filter.llm_tool(name="aihot_hot_topics")
+    async def _llm_hot_topics(self, event: AstrMessageEvent) -> str:
+        """获取 AI HOT 当前多来源 AI 热点榜 Top 10。用户询问现在 AI 圈最热的话题时调用。"""
+
+        return await self._fetch_text(
+            self._client.get_hot_topics, self._renderer(format_hot_topics)
+        )
+
     def __init__(self, context: Context, config: AstrBotConfig | None = None) -> None:
         super().__init__(context)
         self.config = config if config is not None else AstrBotConfig()
@@ -521,25 +557,29 @@ class AihotPlugin(Star):
     async def _run(self, event, coro_factory, formatter):
         """Run an API call with shared user-facing error handling."""
 
+        return event.plain_result(await self._fetch_text(coro_factory, formatter))
+
+    async def _fetch_text(self, coro_factory, formatter) -> str:
+        """Fetch and render; every failure becomes a short Chinese message."""
+
         try:
             data = await asyncio.wait_for(coro_factory(), INTERACTIVE_TIMEOUT_SECONDS)
         except TimeoutError:
-            return event.plain_result(self._busy_text())
+            return self._busy_text()
         except ValueError as exc:
-            return event.plain_result(f"参数有误：{exc}")
+            return f"参数有误：{exc}"
         except AihotError as exc:
-            return event.plain_result(self._error_text(exc))
+            return self._error_text(exc)
         except Exception:
             # Never surface a traceback to the chat.
             self.logger.exception("AI HOT request crashed.")
-            return event.plain_result("AI HOT 暂时无法访问，请稍后再试。")
+            return "AI HOT 暂时无法访问，请稍后再试。"
         try:
-            text = formatter(data)
+            return formatter(data)
         except Exception:
             # An unexpected payload shape must not break the command.
             self.logger.exception("AI HOT reply rendering failed.")
-            return event.plain_result("AI HOT 返回的数据格式异常，暂时无法展示。")
-        return event.plain_result(text)
+            return "AI HOT 返回的数据格式异常，暂时无法展示。"
 
     def _show_links(self) -> bool:
         return bool(self.config.get("show_links", True))

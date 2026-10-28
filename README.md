@@ -22,6 +22,8 @@
 - 实验性重置监控：每 10 分钟检查新增或实质更新（`GET /api/v1/codex-resets/recent`），管理员在目标会话开启
 - 实验性每日推送：管理员在目标会话中执行 `push on` 后启用
 
+- LLM 工具：注册 `aihot_search_news`、`aihot_latest_daily`、`aihot_hot_topics`，机器人在自然对话中被问到 AI 新闻时可自行调用；可在 AstrBot WebUI 的函数工具管理中停用
+
 插件界面仅承诺本 README 列出的精选动态和关键词搜索功能；其他底层参数按公开接口合同校验，但不作为额外浏览界面承诺。
 
 ## 指令

@@ -346,6 +346,32 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await plugin._client.close()
 
+    async def test_llm_tools_are_registered_and_return_text(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from astrbot.core.provider.register import llm_tools
+
+        for name in ("aihot_search_news", "aihot_latest_daily", "aihot_hot_topics"):
+            tool = llm_tools.get_func(name)
+            self.assertIsNotNone(tool, name)
+            self.assertTrue(tool.description)
+        search = llm_tools.get_func("aihot_search_news")
+        self.assertEqual(list(search.parameters["properties"]), ["query"])
+
+        plugin = self.AihotPlugin(SimpleNamespace(), {})
+        plugin._client.get_items = AsyncMock(
+            return_value={"items": [{"title": "Model launch"}]}
+        )
+        plugin._client.get_hot_topics = AsyncMock(side_effect=_raise_api_error)
+        try:
+            text = await plugin._llm_search_news(None, "OpenAI")
+            self.assertTrue(text.startswith("搜索“OpenAI”"))
+            self.assertIn("Model launch", text)
+            self.assertIn("暂时不可用", await plugin._llm_hot_topics(None))
+        finally:
+            await plugin._client.close()
+
     async def test_handlers_are_registered_on_plugin_module(self) -> None:
         from astrbot.core.star.star_handler import star_handlers_registry
 
@@ -366,6 +392,12 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
             }
             <= names
         )
+
+
+async def _raise_api_error():
+    from astrbot_plugin_aihot.client import AihotAPIError
+
+    raise AihotAPIError(503, "unavailable")
 
 
 async def _return_none():
