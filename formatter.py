@@ -99,7 +99,7 @@ def _append_daily_item(lines: list[str], item: dict, *, show_links: bool) -> Non
         meta.append(f"来源：{_clip(source, 200)}")
     published = item.get("publishedAt") or item.get("published_at") or item.get("date")
     if published:
-        meta.append(f"时间：{_clip(published, 80)}")
+        meta.append(f"时间：{_beijing_time(published)}")
     if meta:
         lines.append("   - " + "｜".join(meta))
     _append_links(lines, item, show_links=show_links)
@@ -292,7 +292,7 @@ def format_story(data: dict, *, show_links: bool = True) -> str:
             or report.get("date")
         )
         if timestamp:
-            report_title += f"（{_clip(timestamp, 80)}）"
+            report_title += f"（{_beijing_time(timestamp)}）"
         lines.append(f"- {report_title}")
         source = _source_name(report)
         if source:

@@ -360,6 +360,15 @@ class FormatterBehaviorTests(unittest.TestCase):
             if "https://aihot.news/items/" in line:
                 self.assertTrue(line.endswith("x" * 900), line[-20:])
 
+    def test_daily_and_story_times_use_beijing_time(self) -> None:
+        item = {"title": "t", "publishedAt": "2026-10-27T23:15:00.000Z"}
+        daily = format_daily({"report": {"sections": [{"items": [item]}]}})
+        self.assertIn("时间：2026-10-28 07:15", daily)
+        story = format_story({"story": {"title": "s", "reports": [item]}})
+        self.assertIn("t（2026-10-28 07:15）", story)
+        dated = format_daily({"report": {"flashes": [{"date": "2026-10-27"}]}})
+        self.assertIn("时间：2026-10-27", dated)
+
 
 if __name__ == "__main__":
     unittest.main()
