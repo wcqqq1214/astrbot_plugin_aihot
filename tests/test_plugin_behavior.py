@@ -492,6 +492,14 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         for monitor in self.monitors:
             await monitor.close()
 
+    def stored_subscriptions(self):
+        from astrbot_plugin_aihot.reset_monitor import RESET_STATE_KV
+
+        return self.stored[RESET_STATE_KV]["subscriptions"]
+
+    def stored_fingerprints(self, target="session"):
+        return self.stored_subscriptions()[target]["fingerprints"]
+
     async def test_baseline_scan_timestamp_and_bookkeeping_edits_are_silent(self):
         await self.monitor.enable("session")
         await self.monitor.poll()
@@ -565,10 +573,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.send.assert_awaited_once()
         self.assertIn("After", self.send.call_args.args[1])
         self.assertTrue(
-            all(
-                v.startswith("fields-v3:")
-                for v in self.stored[RESET_STATE_KV]["fingerprints"].values()
-            )
+            all(v.startswith("fields-v3:") for v in self.stored_fingerprints().values())
         )
         await self.monitor.close()
         restored = self.make_monitor()
@@ -592,10 +597,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         await self.monitor.poll()
         self.send.assert_not_awaited()
         self.assertTrue(
-            all(
-                v.startswith("fields-v3:")
-                for v in self.stored[RESET_STATE_KV]["fingerprints"].values()
-            )
+            all(v.startswith("fields-v3:") for v in self.stored_fingerprints().values())
         )
 
     async def test_formatter_wording_changes_do_not_replay_history(self):
@@ -612,20 +614,33 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
             await self.monitor.poll()
         self.send.assert_not_awaited()
 
-    async def test_partial_delivery_failure_retries_only_unacknowledged_event(self):
-        await self.monitor.enable("session")
+    async def test_changes_are_merged_and_failures_retry_only_that_session(self):
+        await self.monitor.enable("a")
+        await self.monitor.enable("b")
         self.payload["events"].extend(
             [self.event("one", title="one"), self.event("two", title="two")]
         )
-        self.send.side_effect = [True, RuntimeError("delivery failed")]
+
+        async def send(target, text):
+            if target == "b":
+                raise RuntimeError("delivery failed")
+            return True
+
+        self.send.side_effect = send
         with self.assertRaises(RuntimeError):
             await self.monitor.poll()
+        self.assertEqual(self.send.await_count, 2)
+        first = self.send.await_args_list[0].args
+        self.assertEqual(first[0], "a")
+        self.assertIn("one", first[1])
+        self.assertIn("two", first[1])
         self.send.reset_mock(side_effect=True)
         self.send.return_value = True
         await self.monitor.poll()
         self.send.assert_awaited_once()
+        self.assertEqual(self.send.call_args.args[0], "b")
         self.assertIn("two", self.send.call_args.args[1])
-        self.assertNotIn("one", self.send.call_args.args[1])
+        self.assertIsNotNone(self.monitor.last_success_at)
 
     async def test_no_matching_platform_does_not_acknowledge(self):
         from astrbot_plugin_aihot.client import AihotError
@@ -635,10 +650,10 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.send.return_value = False
         with self.assertRaises(AihotError):
             await self.monitor.poll()
-        self.assertNotIn("new", self.monitor.state["fingerprints"])
+        self.assertNotIn("new", self.monitor.fingerprints("session"))
         self.send.return_value = True
         await self.monitor.poll()
-        self.assertIn("new", self.monitor.state["fingerprints"])
+        self.assertIn("new", self.monitor.fingerprints("session"))
 
     async def test_restore_preserves_baseline_and_reports_changes_while_stopped(self):
         await self.monitor.enable("session")
@@ -654,7 +669,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         await self.monitor.enable("session")
         self.payload["events"] = []
         await self.monitor.poll(full=True)
-        self.assertEqual(self.monitor.state["fingerprints"], {})
+        self.assertEqual(self.monitor.fingerprints("session"), {})
         self.send.assert_not_awaited()
 
     async def test_regular_checks_poll_recent_window_and_keep_older_baseline(self):
@@ -665,7 +680,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.client.get_codex_resets.assert_not_awaited()
         self.client.get_recent_codex_resets.assert_awaited_once()
         self.send.assert_awaited_once()
-        self.assertEqual(set(self.monitor.state["fingerprints"]), {"old", "new"})
+        self.assertEqual(set(self.monitor.fingerprints("session")), {"old", "new"})
 
     async def test_restored_monitor_reconciles_with_a_full_snapshot_first(self):
         await self.monitor.enable("session")
@@ -676,29 +691,55 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         await restored.poll()
         self.client.get_codex_resets.assert_awaited_once()
 
-    async def test_repeated_enable_keeps_pending_changes_and_target_switch_seeds_baseline(
+    async def test_repeated_enable_keeps_pending_changes_and_new_session_seeds_baseline(
         self,
     ):
-        await self.monitor.enable("first")
+        self.assertTrue(await self.monitor.enable("first"))
         self.payload["events"].append(self.event("new"))
-        await self.monitor.enable("first")
+        self.assertFalse(await self.monitor.enable("first"))
         await self.monitor.poll()
         self.send.assert_awaited_once()
         await self.monitor.enable("second")
         await self.monitor.poll()
         self.assertEqual(self.send.await_count, 1)
-        self.assertEqual(self.monitor.state["target"], "second")
+        self.assertEqual(self.monitor.targets, ["first", "second"])
 
     async def test_failed_enable_preserves_previous_subscription(self):
         await self.monitor.enable("first")
         self.client.get_codex_resets.side_effect = RuntimeError("offline")
         with self.assertRaises(RuntimeError):
             await self.monitor.enable("second")
-        self.assertEqual(self.monitor.state["target"], "first")
+        self.assertEqual(self.monitor.targets, ["first"])
+
+    async def test_disable_one_session_keeps_the_others(self):
+        await self.monitor.enable("a")
+        await self.monitor.enable("b")
+        self.assertFalse(await self.monitor.disable("missing"))
+        self.assertTrue(await self.monitor.disable("a"))
+        self.assertEqual(self.monitor.targets, ["b"])
+        self.assertEqual(list(self.stored_subscriptions()), ["b"])
+        self.assertIsNotNone(self.monitor._task)
+        self.payload["events"].append(self.event("new"))
+        await self.monitor.poll()
+        self.send.assert_awaited_once()
+        self.assertEqual(self.send.call_args.args[0], "b")
+
+    async def test_version_1_state_is_upgraded_on_restore(self):
+        from astrbot_plugin_aihot.reset_monitor import RESET_STATE_KV
+
+        self.stored[RESET_STATE_KV] = {
+            "version": 1,
+            "target": "session",
+            "fingerprints": {"old": "x"},
+        }
+        await self.monitor.restore()
+        self.assertEqual(self.monitor.targets, ["session"])
+        self.assertEqual(self.stored[RESET_STATE_KV]["version"], 2)
+        self.assertEqual(self.stored_fingerprints(), {"old": "x"})
 
     async def test_disable_deletes_subscription_and_stops_requests(self):
         await self.monitor.enable("session")
-        await self.monitor.disable()
+        await self.monitor.disable("session")
         self.client.get_codex_resets.reset_mock()
         await self.monitor.poll()
         self.assertIsNone(self.monitor.state)
@@ -724,7 +765,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.payload["events"].append(self.event("new"))
         poll = asyncio.create_task(self.monitor.poll())
         await asyncio.wait_for(entered.wait(), 1)
-        await asyncio.wait_for(self.monitor.disable(), 1)
+        await asyncio.wait_for(self.monitor.disable("session"), 1)
         self.assertEqual(self.stored, {})
         release.set()
         await poll
@@ -758,6 +799,21 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("/aihot reset", _help_text())
             self.assertNotIn("/aihot resets", _help_text())
             self.assertIn("/aihot resetwatch", _help_text())
+            status_event = SimpleNamespace(unified_msg_origin="session")
+            self.assertIn("未开启", plugin._resetwatch_status_text("session"))
+            plugin._reset_monitor.state = {
+                "version": 2,
+                "subscriptions": {"session": {"fingerprints": {}}},
+            }
+            plugin._reset_monitor.last_error = "offline"
+            from datetime import UTC, datetime
+
+            plugin._reset_monitor.last_error_at = datetime(2026, 10, 28, tzinfo=UTC)
+            status = plugin._resetwatch_status_text(status_event.unified_msg_origin)
+            self.assertIn("共 1 个会话，本会话已订阅", status)
+            self.assertIn("上次成功检查：尚未完成", status)
+            self.assertIn("2026-10-28 08:00", status)
+            self.assertIn("offline", status)
             handlers = star_handlers_registry.get_handlers_by_module_name(
                 AihotPlugin.__module__
             )

@@ -78,6 +78,12 @@ class _BareAihotFilter(CustomFilter):
         return event.is_at_or_wake_command and event.message_str.strip() == "aihot"
 
 
+def _beijing_clock(moment: datetime | None) -> str:
+    if moment is None:
+        return "尚未完成"
+    return moment.astimezone(ZoneInfo(DAILY_TIMEZONE)).strftime("%Y-%m-%d %H:%M")
+
+
 def _help_text() -> str:
     return (
         "AI HOT 指令：\n"
@@ -92,10 +98,10 @@ def _help_text() -> str:
         "· /aihot story <名次|publicId|链接> 事件详情\n"
         "· /aihot search <关键词> 关键词搜索\n"
         "· /aihot reset 最新 Codex 重置/发卡状态\n"
-        "· /aihot resetwatch on/off/status 重置监控（管理员）\n"
+        "· /aihot resetwatch on/off/status/clear 重置监控（管理员）\n"
         "· /aihot push on/off/status/clear 实验性每日推送（管理员）\n"
         "\n推送需在目标会话执行 push on，可为多个会话分别开启；clear 清空全部。"
-        f"\n重置监控每 {POLL_MINUTES} 分钟检查，首次开启不推送历史；独立保存一个目标会话。"
+        f"\n重置监控每 {POLL_MINUTES} 分钟检查，可为多个会话分别开启，首次开启不推送历史。"
         "\n" + ATTR_TEXT
     )
 
@@ -336,41 +342,62 @@ class AihotPlugin(Star):
     @_aihot_group.command("resetwatch")
     @filter.permission_type(PermissionType.ADMIN)
     async def _aihot_resetwatch(self, event: AstrMessageEvent, action: str = "status"):
+        target = str(getattr(event, "unified_msg_origin", "") or "").strip()
         if action == "status":
-            state = self._reset_monitor.state
-            if not state:
-                return event.plain_result("AI HOT 重置监控：未开启。")
-            location = (
-                "本会话"
-                if state["target"] == getattr(event, "unified_msg_origin", None)
-                else "其他会话"
-            )
+            return event.plain_result(self._resetwatch_status_text(target))
+        if action not in ("on", "off", "clear"):
             return event.plain_result(
-                f"AI HOT 重置监控：已开启，目标为{location}，每 {POLL_MINUTES} 分钟检查。"
+                "用法：/aihot resetwatch on/off/status/clear（clear 清空所有会话）"
             )
-        if action not in ("on", "off"):
-            return event.plain_result("用法：/aihot resetwatch on/off/status")
         try:
-            if action == "off":
+            if action == "clear":
                 await self._reset_monitor.disable()
-                return event.plain_result("已关闭 AI HOT 重置监控。")
-            target = str(getattr(event, "unified_msg_origin", "") or "").strip()
+                return event.plain_result("已关闭 AI HOT 重置监控（所有会话）。")
             if not target:
-                return event.plain_result("开启失败：当前会话没有可保存的目标。")
-            await asyncio.wait_for(
+                return event.plain_result("操作失败：当前会话没有可保存的目标。")
+            if action == "off":
+                if not await self._reset_monitor.disable(target):
+                    return event.plain_result("本会话未开启 AI HOT 重置监控。")
+                return event.plain_result("已关闭本会话的 AI HOT 重置监控。")
+            added = await asyncio.wait_for(
                 self._reset_monitor.enable(target), INTERACTIVE_TIMEOUT_SECONDS
             )
         except TimeoutError:
             return event.plain_result(self._busy_text())
         except AihotError as exc:
             return event.plain_result(self._error_text(exc))
-        except Exception as exc:  # noqa: BLE001
-            self.logger.error("AI HOT reset watch configuration failed: %s", exc)
+        except Exception:
+            self.logger.exception("AI HOT reset watch configuration failed.")
             return event.plain_result("重置监控设置失败，请查看插件日志后重试。")
+        if not added:
+            return event.plain_result("本会话已开启 AI HOT 重置监控。")
         return event.plain_result(
-            f"已开启 AI HOT 重置监控，每 {POLL_MINUTES} 分钟检查并通知本会话；"
-            "首次开启不推送历史记录，仅保存一个目标会话。" + self._proactive_note(event)
+            f"已为本会话开启 AI HOT 重置监控，每 {POLL_MINUTES} 分钟检查；"
+            "首次开启不推送历史记录。" + self._proactive_note(event)
         )
+
+    def _resetwatch_status_text(self, target: str) -> str:
+        monitor = self._reset_monitor
+        targets = monitor.targets
+        if not targets:
+            return "AI HOT 重置监控：未开启。"
+        here = "已订阅" if target in targets else "未订阅"
+        lines = [
+            (
+                f"AI HOT 重置监控：已开启，共 {len(targets)} 个会话，本会话{here}；"
+                f"每 {POLL_MINUTES} 分钟检查。"
+            ),
+            "上次成功检查：" + _beijing_clock(monitor.last_success_at),
+        ]
+        if monitor.last_error and (
+            monitor.last_success_at is None
+            or monitor.last_error_at > monitor.last_success_at
+        ):
+            lines.append(
+                f"最近一次检查失败（{_beijing_clock(monitor.last_error_at)}）："
+                f"{monitor.last_error}"
+            )
+        return "\n".join(lines)
 
     # ------------------------------------------------------------ LLM tools
     # Tool results are returned to the model, which summarises them for the

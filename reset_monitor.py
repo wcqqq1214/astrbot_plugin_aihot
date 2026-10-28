@@ -6,11 +6,13 @@ import asyncio
 import hashlib
 import json
 import time
+from datetime import UTC, datetime
 
 from .client import AihotError
 from .formatter import codex_reset_view, format_codex_resets
 
 RESET_STATE_KV = "aihot_reset_watch"
+STATE_VERSION = 2
 # Upstream collects every 10 minutes and allows one read per client per
 # 10 minutes on the reset endpoints.
 POLL_SECONDS = 600
@@ -45,14 +47,51 @@ def _legacy_fingerprint(event: dict) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _valid_fingerprints(value) -> bool:
+    return isinstance(value, dict) and all(
+        isinstance(key, str) and isinstance(fp, str) for key, fp in value.items()
+    )
+
+
+def _parse_state(state) -> dict | None:
+    """Validate persisted state; version 1 (single target) is upgraded."""
+
+    if not isinstance(state, dict):
+        return None
+    if state.get("version") == 1:
+        target = state.get("target")
+        if not isinstance(target, str) or not target.strip():
+            return None
+        if not _valid_fingerprints(state.get("fingerprints")):
+            return None
+        return {
+            "version": STATE_VERSION,
+            "subscriptions": {target: {"fingerprints": state["fingerprints"]}},
+        }
+    subscriptions = state.get("subscriptions")
+    if state.get("version") != STATE_VERSION or not isinstance(subscriptions, dict):
+        return None
+    for target, subscription in subscriptions.items():
+        if not isinstance(target, str) or not target.strip():
+            return None
+        if not isinstance(subscription, dict) or not _valid_fingerprints(
+            subscription.get("fingerprints")
+        ):
+            return None
+    return state if subscriptions else None
+
+
 class ResetMonitor:
-    """Own one session subscription and acknowledge only successful sends.
+    """Deliver reset changes to subscribed sessions, acknowledging per session.
+
+    Each session keeps its own fingerprint baseline, so a delivery failure in
+    one session never hides or repeats changes for another.  Changes found in
+    one check are merged into a single message per session.
 
     Locking: ``_config_lock`` serialises enable/disable, ``_poll_lock``
     serialises checks, and ``_state_lock`` guards each persisted write.  A
-    configuration change bumps ``_generation`` so a check that is still
-    running cannot write stale state back, and disabling never waits for a
-    slow network call or delivery.
+    check only updates sessions that are still subscribed when it writes, and
+    disabling never waits for a slow network call or delivery.
     """
 
     def __init__(
@@ -77,29 +116,33 @@ class ResetMonitor:
         self._config_lock = asyncio.Lock()
         self._poll_lock = asyncio.Lock()
         self._state_lock = asyncio.Lock()
-        self._generation = 0
         self._task: asyncio.Task | None = None
         self._clock = clock
         self._show_links = show_links
         self._last_full_sync: float | None = None
+        # Runtime health for status replies; not persisted.
+        self.last_success_at: datetime | None = None
+        self.last_error: str | None = None
+        self.last_error_at: datetime | None = None
+
+    @property
+    def targets(self) -> list[str]:
+        return list((self.state or {}).get("subscriptions", {}))
+
+    def fingerprints(self, target: str) -> dict[str, str]:
+        subscription = (self.state or {}).get("subscriptions", {}).get(target)
+        return dict(subscription["fingerprints"]) if subscription else {}
 
     async def restore(self) -> None:
-        state = await self._load_state(RESET_STATE_KV, None)
-        if state is None:
+        raw = await self._load_state(RESET_STATE_KV, None)
+        if raw is None:
             return
-        if (
-            not isinstance(state, dict)
-            or state.get("version") != 1
-            or not isinstance(state.get("target"), str)
-            or not state["target"].strip()
-            or not isinstance(state.get("fingerprints"), dict)
-            or any(
-                not isinstance(key, str) or not isinstance(value, str)
-                for key, value in state["fingerprints"].items()
-            )
-        ):
+        state = _parse_state(raw)
+        if state is None:
             self._logger.warning("AI HOT reset watch state is invalid; not restored.")
             return
+        if state is not raw:
+            await self._save_state(RESET_STATE_KV, state)
         self.state = state
         self._start()
 
@@ -107,39 +150,53 @@ class ResetMonitor:
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._loop(), name="aihot-reset-watch")
 
-    async def enable(self, target: str) -> None:
+    async def enable(self, target: str) -> bool:
+        """Subscribe ``target``; returns False when it was already subscribed."""
+
         if not target.strip():
             raise ValueError("target session is required")
         async with self._config_lock:
-            if self.state and self.state["target"] == target:
+            if target in self.targets:
                 self._start()
-                return
-            # A failed baseline read leaves the previous subscription intact.
+                return False
+            # A failed baseline read leaves existing subscriptions intact.
             data = await self.client.get_codex_resets()
-            state = {
-                "version": 1,
-                "target": target,
-                "fingerprints": {
-                    event["id"]: _fingerprint(event) for event in data["events"]
-                },
-            }
-            await self.close()
+            baseline = {event["id"]: _fingerprint(event) for event in data["events"]}
             async with self._state_lock:
-                self._generation += 1
+                subscriptions = dict((self.state or {}).get("subscriptions", {}))
+                subscriptions[target] = {"fingerprints": baseline}
+                state = {"version": STATE_VERSION, "subscriptions": subscriptions}
                 await self._save_state(RESET_STATE_KV, state)
                 self.state = state
-            self._last_full_sync = self._clock()
+            if self._last_full_sync is None:
+                self._last_full_sync = self._clock()
             self._start()
+            return True
 
-    async def disable(self) -> None:
+    async def disable(self, target: str | None = None) -> bool:
+        """Unsubscribe ``target`` (or everyone); returns False if not subscribed."""
+
         async with self._config_lock:
-            # Cancelling the loop interrupts any check that is waiting on the
-            # network or a delivery, so disabling returns promptly.
-            await self.close()
+            if target is not None and target not in self.targets:
+                return False
+            remaining = {
+                key: value
+                for key, value in (self.state or {}).get("subscriptions", {}).items()
+                if target is not None and key != target
+            }
+            if not remaining:
+                # Cancelling the loop interrupts any check that is waiting on
+                # the network or a delivery, so disabling returns promptly.
+                await self.close()
             async with self._state_lock:
-                self._generation += 1
-                await self._delete_state(RESET_STATE_KV)
-                self.state = None
+                if remaining:
+                    state = {"version": STATE_VERSION, "subscriptions": remaining}
+                    await self._save_state(RESET_STATE_KV, state)
+                    self.state = state
+                else:
+                    await self._delete_state(RESET_STATE_KV)
+                    self.state = None
+            return True
 
     async def close(self) -> None:
         task, self._task = self._task, None
@@ -147,12 +204,22 @@ class ResetMonitor:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    async def _store(self, generation: int, state: dict) -> bool:
-        """Persist ``state`` unless the subscription changed meanwhile."""
+    async def _ack(self, target: str, fingerprints: dict[str, str]) -> bool:
+        """Persist one session's baseline if it is still subscribed."""
 
         async with self._state_lock:
-            if generation != self._generation:
+            subscriptions = (self.state or {}).get("subscriptions", {})
+            if target not in subscriptions:
                 return False
+            if subscriptions[target]["fingerprints"] == fingerprints:
+                return True
+            state = {
+                "version": STATE_VERSION,
+                "subscriptions": {
+                    **subscriptions,
+                    target: {"fingerprints": dict(fingerprints)},
+                },
+            }
             await self._save_state(RESET_STATE_KV, state)
             self.state = state
             return True
@@ -176,51 +243,71 @@ class ResetMonitor:
         """Check for changes; ``full`` forces or skips a full snapshot read."""
 
         async with self._poll_lock:
-            base = self.state
-            if base is None:
-                return
-            generation = self._generation
-            if full is None:
-                full = self._full_sync_due()
-            if full:
-                data = await self.client.get_codex_resets()
-                self._last_full_sync = self._clock()
-            else:
-                data = await self.client.get_recent_codex_resets()
-            target = base["target"]
-            previous = base["fingerprints"]
-            if full:
-                # Replace the full snapshot so withdrawn entries do not linger.
-                current = {event["id"] for event in data["events"]}
-                acknowledged = {k: v for k, v in previous.items() if k in current}
-            else:
-                # The recent window omits older events; keep their baseline.
-                acknowledged = dict(previous)
-            for event in data["events"]:
-                fingerprint = _fingerprint(event)
-                old_fingerprint = previous.get(event["id"])
-                if old_fingerprint == fingerprint:
-                    continue
-                if old_fingerprint is not None and (
-                    old_fingerprint.startswith(_RENDERED_TEXT_PREFIX)
-                    or old_fingerprint == _legacy_fingerprint(event)
-                ):
-                    acknowledged[event["id"]] = fingerprint
-                    continue
-                text = format_codex_resets(
-                    {**data, "events": [event]},
-                    1,
-                    notification=True,
-                    show_links=self._show_links(),
+            try:
+                await self._poll(full)
+            except Exception as exc:
+                self.last_error = str(exc)[:200] or type(exc).__name__
+                self.last_error_at = datetime.now(UTC)
+                raise
+            self.last_success_at = datetime.now(UTC)
+
+    async def _poll(self, full: bool | None) -> None:
+        if not self.targets:
+            return
+        if full is None:
+            full = self._full_sync_due()
+        if full:
+            data = await self.client.get_codex_resets()
+            self._last_full_sync = self._clock()
+        else:
+            data = await self.client.get_recent_codex_resets()
+        failures: list[BaseException] = []
+        for target in self.targets:
+            try:
+                await self._deliver(target, data, full)
+            except Exception as exc:  # noqa: BLE001 - other sessions still get theirs
+                self._logger.warning(
+                    "AI HOT reset notification to %s failed: %s", target, exc
                 )
-                delivered = await self._send(target, text)
-                if delivered is False:
-                    raise AihotError("No platform accepted the reset notification")
+                failures.append(exc)
+        if failures:
+            raise failures[0]
+
+    async def _deliver(self, target: str, data: dict, full: bool) -> None:
+        previous = self.fingerprints(target)
+        if full:
+            # Replace the full snapshot so withdrawn entries do not linger.
+            current = {event["id"] for event in data["events"]}
+            acknowledged = {k: v for k, v in previous.items() if k in current}
+        else:
+            # The recent window omits older events; keep their baseline.
+            acknowledged = dict(previous)
+        changed: list[dict] = []
+        pending: dict[str, str] = {}
+        for event in data["events"]:
+            fingerprint = _fingerprint(event)
+            old_fingerprint = previous.get(event["id"])
+            if old_fingerprint == fingerprint:
+                continue
+            if old_fingerprint is not None and (
+                old_fingerprint.startswith(_RENDERED_TEXT_PREFIX)
+                or old_fingerprint == _legacy_fingerprint(event)
+            ):
                 acknowledged[event["id"]] = fingerprint
-                # Persist each success so a later send failure retries only the rest.
-                base = {**base, "fingerprints": dict(acknowledged)}
-                if not await self._store(generation, base):
-                    return
-            state = {**base, "fingerprints": acknowledged}
-            if state != base:
-                await self._store(generation, state)
+                continue
+            changed.append(event)
+            pending[event["id"]] = fingerprint
+        if changed:
+            text = format_codex_resets(
+                {**data, "events": changed},
+                len(changed),
+                notification=True,
+                show_links=self._show_links(),
+            )
+            delivered = await self._send(target, text)
+            if delivered is False:
+                # Keep silent adoptions; changed events retry next check.
+                await self._ack(target, acknowledged)
+                raise AihotError("No platform accepted the reset notification")
+            acknowledged.update(pending)
+        await self._ack(target, acknowledged)
