@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import math
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -53,6 +54,8 @@ POLL_MINUTES = POLL_SECONDS // 60
 INTERACTIVE_TIMEOUT_SECONDS = 20.0
 # The hot-topic board is a Top 10; small numbers in /aihot story are ranks.
 HOT_BOARD_SIZE = 10
+# Bound on remembered senders for the per-user command cooldown.
+MAX_COOLDOWN_ENTRIES = 1024
 # Adapters whose send_by_session only delivers in some scenes (AstrBot skips
 # channel sends without a recently cached message ID).
 PROACTIVE_LIMITED_PLATFORMS = frozenset({"qq_official", "qq_official_webhook"})
@@ -443,6 +446,8 @@ class AihotPlugin(Star):
         self._push_targets: list[str] = []
         self._push_job_id: str | None = None
         self._sleep = asyncio.sleep
+        self._clock = time.monotonic
+        self._last_query_at: dict[str, float] = {}
 
     async def initialize(self) -> None:
         """Recreate the HTTP client and restore a valid scheduled push."""
@@ -641,6 +646,9 @@ class AihotPlugin(Star):
     async def _run(self, event, coro_factory, formatter):
         """Run an API call with shared user-facing error handling."""
 
+        wait = self._cooldown_remaining(event)
+        if wait > 0:
+            return event.plain_result(f"操作太频繁，请 {math.ceil(wait)} 秒后再试。")
         result = event.plain_result(await self._fetch_text(coro_factory, formatter))
         use_t2i = getattr(result, "use_t2i", None)
         if self.config.get("image_render", False) and callable(use_t2i):
@@ -669,6 +677,37 @@ class AihotPlugin(Star):
             # An unexpected payload shape must not break the command.
             self.logger.exception("AI HOT reply rendering failed.")
             return "AI HOT 返回的数据格式异常，暂时无法展示。"
+
+    def _cooldown_remaining(self, event) -> float:
+        """Per-user cooldown for query commands; admins are exempt.
+
+        Records the attempt when allowed, so the window starts at each
+        accepted command.
+        """
+
+        try:
+            cooldown = max(0.0, float(self.config.get("user_cooldown_seconds", 5)))
+        except (TypeError, ValueError):
+            cooldown = 5.0
+        get_sender = getattr(event, "get_sender_id", None)
+        if cooldown == 0 or not callable(get_sender):
+            return 0.0
+        is_admin = getattr(event, "is_admin", None)
+        if callable(is_admin) and is_admin():
+            return 0.0
+        sender = f"{getattr(event, 'unified_msg_origin', '')}|{get_sender()}"
+        now = self._clock()
+        last = self._last_query_at.get(sender)
+        if last is not None and now - last < cooldown:
+            return cooldown - (now - last)
+        self._last_query_at[sender] = now
+        if len(self._last_query_at) > MAX_COOLDOWN_ENTRIES:
+            self._last_query_at = {
+                key: at
+                for key, at in self._last_query_at.items()
+                if now - at < cooldown
+            }
+        return 0.0
 
     def _show_links(self) -> bool:
         return bool(self.config.get("show_links", True))

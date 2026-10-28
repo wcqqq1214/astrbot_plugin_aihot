@@ -359,6 +359,40 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await plugin._client.close()
 
+    async def test_query_commands_have_a_per_user_cooldown(self) -> None:
+        from types import SimpleNamespace
+
+        plugin = self.AihotPlugin(SimpleNamespace(), {"user_cooldown_seconds": 10})
+        now = [100.0]
+        plugin._clock = lambda: now[0]
+
+        async def payload():
+            return {}
+
+        def event(sender, admin=False):
+            return SimpleNamespace(
+                unified_msg_origin="group",
+                get_sender_id=lambda: sender,
+                is_admin=lambda: admin,
+                plain_result=lambda text: text,
+            )
+
+        try:
+            self.assertEqual(await plugin._run(event("u1"), payload, str), "{}")
+            self.assertIn(
+                "请 10 秒后再试", await plugin._run(event("u1"), payload, str)
+            )
+            self.assertEqual(await plugin._run(event("u2"), payload, str), "{}")
+            self.assertEqual(
+                await plugin._run(event("u1", admin=True), payload, str), "{}"
+            )
+            now[0] += 10
+            self.assertEqual(await plugin._run(event("u1"), payload, str), "{}")
+            plugin.config["user_cooldown_seconds"] = 0
+            self.assertEqual(await plugin._run(event("u1"), payload, str), "{}")
+        finally:
+            await plugin._client.close()
+
     async def test_handlers_are_registered_on_plugin_module(self) -> None:
         from astrbot.core.star.star_handler import star_handlers_registry
 

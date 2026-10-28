@@ -94,6 +94,7 @@ git clone https://github.com/wcqqq1214/astrbot_plugin_aihot
 ## 配置
 
 - `items_show_limit`：动态和搜索单条回复最多展示条数（默认 10，最大 30）；插件只向 AI HOT 请求要展示的条数
+- `user_cooldown_seconds`：同一用户在同一会话中两次查询指令的最短间隔秒数（默认 `5`，`0` 表示不限制，管理员不受限制）
 - `push_enable`：是否启用每日推送（默认 `false`；必须同时存在目标会话）
 - `push_time`：每日推送时间 `HH:MM`（默认 `08:00`）
 - `push_timezone`：IANA 时区（默认 `Asia/Shanghai`）

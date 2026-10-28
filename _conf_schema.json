@@ -37,5 +37,11 @@
     "type": "bool",
     "default": false,
     "hint": "开启后指令回复交给 AstrBot 文转图服务渲染，仅超过 AstrBot「文本转图像字数阈值」的回复会变成图片；图片中的链接不可点击。关闭时跟随 AstrBot 全局设置。"
+  },
+  "user_cooldown_seconds": {
+    "description": "查询指令的单用户冷却时间（秒）",
+    "type": "int",
+    "default": 5,
+    "hint": "同一用户在同一会话中两次查询指令的最短间隔，0 表示不限制；管理员不受限制。用于避免刷屏和触发 AI HOT 的访问频率限制。"
   }
 }
