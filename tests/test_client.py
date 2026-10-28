@@ -302,6 +302,32 @@ class AihotClientBehaviorTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await api.close()
 
+    async def test_story_id_is_one_encoded_path_segment(self) -> None:
+        paths = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            paths.append(request.url.raw_path.decode())
+            return httpx.Response(200, json={"story": {}}, request=request)
+
+        api = await self._client(handler)
+        try:
+            await api.get_story("  abc123  ")
+            await api.get_story("../../../agent")
+            await api.get_story("x?limit=100")
+            for invalid in ("", "   ", ".", "..", "a" * 129):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    await api.get_story(invalid)
+        finally:
+            await api.close()
+        self.assertEqual(
+            paths,
+            [
+                "/api/v1/stories/abc123",
+                "/api/v1/stories/..%2F..%2F..%2Fagent",
+                "/api/v1/stories/x%3Flimit%3D100",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -39,6 +39,8 @@ VALID_MODES = ("selected", "all")
 VALID_WINDOWS = ("24h", "7d")
 VALID_BY = ("timeline", "published")
 VALID_CATEGORIES = ("ai-models", "ai-products", "industry", "paper", "tip")
+# OpenAPI declares publicId as a string with maxLength 128.
+MAX_PUBLIC_ID_CHARS = 128
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _S_MAXAGE_RE = re.compile(r"(?:^|,)\s*s-maxage\s*=\s*\"?(\d+)\"?", re.IGNORECASE)
@@ -497,9 +499,16 @@ class AihotClient:
     async def get_story(self, public_id: str) -> dict:
         """Event detail: reporting timeline + AI summary + related events."""
 
+        public_id = (public_id or "").strip()
         if not public_id:
             raise ValueError("public_id is required")
-        return await self._get(f"/api/v1/stories/{public_id}")
+        if len(public_id) > MAX_PUBLIC_ID_CHARS:
+            raise ValueError(f"public_id must be at most {MAX_PUBLIC_ID_CHARS} characters")
+        if public_id in (".", ".."):
+            raise ValueError("public_id is invalid")
+        # Encode as one opaque path segment so user input cannot add path
+        # segments, dot segments or query parameters to the request.
+        return await self._get(f"/api/v1/stories/{quote(public_id, safe='')}")
 
     # ----------------------------------------------------------------- dailies
 
