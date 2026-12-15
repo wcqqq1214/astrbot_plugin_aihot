@@ -209,3 +209,6 @@ __marimo__/
 # AstrBot runtime data written into the plugin root via the local symlink
 # (contains cmd_config.json with credentials — never commit).
 /data/
+
+# macOS Finder metadata
+.DS_Store
