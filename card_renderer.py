@@ -600,8 +600,6 @@ def build_reset_card(
     events = _dicts(data.get("events"))
     if latest_only and events:
         events = [max(events, key=_reset_event_time)]
-    else:
-        events = events[:10]
     card_items = [_format_reset_card_item(event) for event in events]
     badge = "重置监控：新增或更新" if notification else f"{source_label} · 额度重置"
     title = f"{display_name} 最新重置" if latest_only else f"{display_name} 重置记录"
@@ -656,7 +654,7 @@ def build_watch_alert_card(
     """Build card template data for selected-changes radar matches."""
 
     card_items: list[dict[str, Any]] = []
-    for item, reasons in matches[:12]:
+    for item, reasons in matches:
         meta = _item_meta(item)
         card_items.append(
             {

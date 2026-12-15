@@ -8,6 +8,7 @@ import json
 import time
 from collections.abc import Iterable
 from datetime import UTC, datetime
+from itertools import batched
 
 from .client import (
     HOURLY_LIMIT_STATUSES,
@@ -90,14 +91,17 @@ def _source_view(event: dict) -> dict:
                 else (post.get("stage"), index)
             )
         )
-        posts.append(
-            {
-                "key": _digest(identity),
-                "at": str(post.get("publishedAt") or ""),
-                "hash": _digest(rendered),
-                "visible": index < MAX_RESET_POSTS,
-            }
-        )
+        source = {
+            "key": _digest(identity),
+            "at": str(post.get("publishedAt") or ""),
+            "hash": _digest(rendered),
+            "visible": index < MAX_RESET_POSTS,
+        }
+        # Full history drops complete texts after 30 Beijing days.
+        if post.get("fullText") or post.get("fullOriginalText"):
+            excerpt = {**post, "fullText": None, "fullOriginalText": None}
+            source["excerpt"] = _digest(codex_reset_post_view(excerpt))
+        posts.append(source)
     return {
         "fields": _digest(
             {
@@ -147,7 +151,13 @@ def _source_changed(previous: dict, current: dict) -> bool:
     return any(
         key not in before
         or key not in after
-        or before[key]["hash"] != after[key]["hash"]
+        or (
+            before[key]["hash"] != after[key]["hash"]
+            and (
+                "excerpt" in after[key]
+                or before[key].get("excerpt") != after[key]["hash"]
+            )
+        )
         for key in visible
     )
 
@@ -654,16 +664,18 @@ class ResetMonitor:
                 continue
             changed.append(event)
             pending[event["id"]] = view
-        if changed:
-            if self._send_card is not None:
-                if self._generations.get((target, provider)) is not generation:
+        for batch in batched(changed, 10):
+            if self._generations.get((target, provider)) is not generation:
+                return
+            page = {**data, "events": list(batch)}
+            if self._send_card and await self._send_card(target, provider, page):
+                for event in batch:
+                    acknowledged[event["id"]] = pending[event["id"]]
+                if not await self._ack(target, provider, generation, acknowledged):
                     return
-                if await self._send_card(target, provider, {**data, "events": changed}):
-                    acknowledged.update(pending)
-                    await self._ack(target, provider, generation, acknowledged)
-                    return
+                continue
             for text, completed in iter_reset_notifications(
-                {**data, "events": changed},
+                page,
                 provider=provider,
                 show_links=self._target_show_links(target),
                 max_chars=self._target_max_chars(target),

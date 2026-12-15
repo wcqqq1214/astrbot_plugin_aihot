@@ -536,6 +536,9 @@ class AihotClientBehaviorTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(client.AihotAPIError) as ctx:
                 await api.get_hot_topics()
             self.assertEqual(ctx.exception.status, 566)
+            self.assertGreater(api.backoff_remaining(), 3590)
+            with self.assertRaises(client.AihotAPIError):
+                await api.get_latest_daily()
         finally:
             await api.close()
         self.assertEqual(self.calls, 1)

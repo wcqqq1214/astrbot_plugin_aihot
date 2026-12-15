@@ -12,7 +12,7 @@ import asyncio
 import inspect
 import math
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from astrbot.api import AstrBotConfig
@@ -590,12 +590,14 @@ class AihotPlugin(Star):
         elif not self._weekly_push_targets and not self._monthly_push_targets:
             lines.append("AI HOT 每日推送：未开启。")
         if self._weekly_push_targets:
+            hh, mm, tz = self._push_schedule("weekly")
             here = "已订阅" if target in self._weekly_push_targets else "未订阅"
             lines.append(
                 f"AI HOT 每周周报推送：已开启，共 {len(self._weekly_push_targets)} 个会话，"
                 f"本会话{here}；每周一 {hh:02d}:{mm:02d}（{tz}）推送。"
             )
         if self._monthly_push_targets:
+            hh, mm, tz = self._push_schedule("monthly")
             here = "已订阅" if target in self._monthly_push_targets else "未订阅"
             lines.append(
                 f"AI HOT 每月月报推送：已开启，共 {len(self._monthly_push_targets)} 个会话，"
@@ -638,10 +640,14 @@ class AihotPlugin(Star):
         if "daily" in kinds and not self.config.get("push_enable", False):
             self.config["push_enable"] = True
             await self._save_config()
-        hh, mm, tz = self._push_schedule()
-        names = "、".join(_PUSH_KIND_LABELS[k] for k in kinds)
+        schedules = []
+        for kind in kinds:
+            hh, mm, tz = self._push_schedule(kind)
+            schedules.append(f"{_PUSH_KIND_LABELS[kind]} {hh:02d}:{mm:02d}（{tz}）")
         return (
-            f"已为本会话开启 AI HOT {names}，将在 {hh:02d}:{mm:02d}（{tz}）按周期推送。"
+            "已为本会话开启 AI HOT "
+            + "、".join(schedules)
+            + "。"
             + self._proactive_note(event)
         )
 
@@ -1165,7 +1171,7 @@ class AihotPlugin(Star):
 
         if self._push_job_id_for(kind) is not None:
             return True
-        hh, mm, tz = self._push_schedule()
+        hh, mm, tz = self._push_schedule(kind)
         if kind == "daily":
             job_name = PUSH_JOB_ID
             expr = f"{mm} {hh} * * *"
@@ -1250,7 +1256,7 @@ class AihotPlugin(Star):
                 img = await self._render_card_image(build_hot_topics_card(hot))
                 if img:
                     card_images.append(img)
-            if card_images:
+            if len(card_images) == (daily is not None) + (hot is not None):
                 for target in list(self._push_targets):
                     for img in card_images:
                         await self._deliver_push_chain(
@@ -1300,10 +1306,26 @@ class AihotPlugin(Star):
     ) -> None:
         if not targets:
             return
-        try:
-            data = await fetcher()
-        except AihotError as exc:
-            self.logger.warning("AI HOT %s push unavailable: %s", period_key, exc)
+        today = datetime.now(ZoneInfo(DAILY_TIMEZONE)).date()
+        if period_key == "week":
+            year, week, _ = (today - timedelta(weeks=1)).isocalendar()
+            expected = f"{year}-W{week:02d}"
+        else:
+            expected = (today.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+        for attempt in range(PUSH_DAILY_RETRIES + 1):
+            try:
+                data = await fetcher()
+            except AihotError as exc:
+                self.logger.warning("AI HOT %s push unavailable: %s", period_key, exc)
+                return
+            if data["report"][period_key] == expected:
+                break
+            if attempt < PUSH_DAILY_RETRIES:
+                await self._sleep(PUSH_DAILY_RETRY_SECONDS)
+        else:
+            self.logger.warning(
+                "AI HOT report %s not yet published; skipping push.", expected
+            )
             return
         if self._card_render_enabled():
             img = await self._render_card_image(
@@ -1644,9 +1666,14 @@ class AihotPlugin(Star):
         except (TypeError, ValueError):
             return default
 
-    def _push_schedule(self) -> tuple[int, int, str]:
+    def _push_schedule(self, kind: str = "daily") -> tuple[int, int, str]:
         """Resolve push time and timezone from config with safe fallbacks."""
 
+        # Period reports follow the publisher's Beijing calendar.
+        if kind == "weekly":
+            return 10, 5, DAILY_TIMEZONE
+        if kind == "monthly":
+            return 10, 35, DAILY_TIMEZONE
         hh, mm = self._parse_push_time(self.config.get("push_time", DEFAULT_PUSH_TIME))
         tz = self.config.get("push_timezone", DEFAULT_PUSH_TZ)
         try:

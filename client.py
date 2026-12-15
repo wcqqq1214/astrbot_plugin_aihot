@@ -328,6 +328,7 @@ class AihotClient:
         self._closed = False
         # Monotonic deadline of the latest server back-pressure signal.
         self._backoff_until = 0.0
+        self._backoff_status = 0
         # A test seam that also makes all sleeps easy to audit.
         self._sleep: Callable[[float], Awaitable[None]] = sleep or asyncio.sleep
 
@@ -359,12 +360,16 @@ class AihotClient:
         return default
 
     def backoff_remaining(self) -> float:
-        """Seconds until the latest 429/503 Retry-After window ends."""
+        """Seconds until the current rate-limit window ends."""
 
         return max(0.0, self._backoff_until - time.monotonic())
 
-    def _note_backoff(self, delay: float) -> None:
-        self._backoff_until = max(self._backoff_until, time.monotonic() + delay)
+    def _note_backoff(self, delay: float, status: int) -> float:
+        deadline = time.monotonic() + delay
+        if deadline > self._backoff_until:
+            self._backoff_until = deadline
+            self._backoff_status = status
+        return deadline
 
     def _default_freshness(self, path: str) -> int:
         return self._match_prefix(path, THROTTLE_SECONDS, DEFAULT_THROTTLE_SECONDS)
@@ -500,7 +505,15 @@ class AihotClient:
         if etag:
             headers["If-None-Match"] = etag
 
+        waited_until = 0.0
         while True:
+            if self._backoff_until > waited_until and self.backoff_remaining():
+                stale = self._stale_result(
+                    url, cached, time.monotonic(), "shared backoff"
+                )
+                if stale is not None:
+                    return stale
+                raise AihotAPIError(self._backoff_status, "backoff")
             try:
                 response = await self._http.get(url, headers=headers)
             except httpx.HTTPError as exc:
@@ -573,6 +586,8 @@ class AihotClient:
                 )
 
             if response.status_code == httpx.codes.TOO_MANY_REQUESTS:
+                delay = _parse_retry_after(response)
+                waited_until = self._note_backoff(delay, response.status_code)
                 retry_429 += 1
                 if retry_429 > MAX_429_RETRIES:
                     stale = self._stale_result(
@@ -584,13 +599,12 @@ class AihotClient:
                     if stale is not None:
                         return stale
                     raise AihotAPIError.from_response(response)
-                delay = _parse_retry_after(response)
-                self._note_backoff(delay)
                 self._logger.warning("AI HOT 429 for %s, retrying in %.1fs", url, delay)
                 await self._sleep(delay)
                 continue
 
             if response.status_code in HOURLY_LIMIT_STATUSES:
+                self._note_backoff(3600, response.status_code)
                 self._logger.warning(
                     "AI HOT %s hourly IP limit hit for %s; skipping retries.",
                     response.status_code,
@@ -608,6 +622,10 @@ class AihotClient:
 
             if 500 <= response.status_code < 600:
                 retry_5xx += 1
+                delay = min(2**retry_5xx, 30)
+                if response.status_code == httpx.codes.SERVICE_UNAVAILABLE:
+                    delay = _parse_retry_after(response, default=delay)
+                    waited_until = self._note_backoff(delay, response.status_code)
                 if retry_5xx > MAX_5XX_RETRIES:
                     stale = self._stale_result(
                         url,
@@ -618,11 +636,6 @@ class AihotClient:
                     if stale is not None:
                         return stale
                     raise AihotAPIError.from_response(response)
-                if response.status_code == httpx.codes.SERVICE_UNAVAILABLE:
-                    delay = _parse_retry_after(response, default=min(2**retry_5xx, 30))
-                    self._note_backoff(delay)
-                else:
-                    delay = min(2**retry_5xx, 30)
                 self._logger.warning(
                     "AI HOT %s for %s, retrying in %.1fs",
                     response.status_code,

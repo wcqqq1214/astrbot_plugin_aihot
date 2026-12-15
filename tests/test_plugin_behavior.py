@@ -191,7 +191,7 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(main, "INTERACTIVE_TIMEOUT_SECONDS", 0.01):
                 text = await plugin._run(event, lambda: asyncio.sleep(10), str)
                 self.assertIn("响应超时", text)
-                plugin._client._note_backoff(42)
+                plugin._client._note_backoff(42, 429)
                 text = await plugin._run(event, lambda: asyncio.sleep(10), str)
             self.assertIn("请约 42 秒后再试", text)
         finally:
@@ -892,6 +892,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 "publishedAt": "2026-10-18T00:00:00+08:00",
                 "url": "https://source/old",
                 "text": "Old source",
+                "fullText": "Complete old source",
             },
         ]
 
@@ -903,6 +904,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
 
         self.client.get_recent_codex_resets.side_effect = recent
         await self.monitor.enable("session")
+        self.payload["events"][0]["posts"][1]["fullText"] = None
         for full in (False, True, False):
             await self.monitor.poll(full=full)
         self.send.assert_not_awaited()
@@ -1611,7 +1613,6 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         async def delete(k):
             stored.pop(k, None)
 
-        snapshot_cursors = iter(["cur-0", "cur-reset"])
         pages = [
             {
                 "schemaVersion": 1,
@@ -1620,13 +1621,17 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 "changes": [
                     {
                         "op": "upsert",
+                        "item": {"id": "i0", "title": "DeepSeek withdrawn"},
+                    },
+                    {
+                        "op": "upsert",
                         "item": {
                             "id": "i1",
                             "title": "DeepSeek-R2 Released",
                             "category": "ai-models",
                             "links": {"aihot": "https://aihot.news/i/1"},
                         },
-                    }
+                    },
                 ],
             },
             {
@@ -1649,11 +1654,11 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         ]
         client = AsyncMock()
         client.get_selected_snapshot = AsyncMock(
-            side_effect=lambda **kw: {
-                "schemaVersion": 1,
-                "cursor": next(snapshot_cursors),
-                "items": [],
-            }
+            side_effect=[
+                {"cursor": "cur-0", "hasMore": True, "nextPage": "p2"},
+                {"cursor": "cur-0", "hasMore": False},
+                {"cursor": "cur-reset", "hasMore": False},
+            ]
         )
         client.get_selected_changes = AsyncMock(side_effect=pages)
         send = AsyncMock(return_value=True)
@@ -1675,6 +1680,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
             await monitor.poll()
             send.assert_awaited_once()
             alert_text = send.call_args.args[1]
+            self.assertNotIn("withdrawn", alert_text)
             self.assertIn("DeepSeek-R2 Released", alert_text)
             self.assertIn("New Benchmark Study", alert_text)
             self.assertEqual(monitor.cursor, "cur-2")
@@ -1707,11 +1713,58 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await monitor.close()
 
+    async def test_watch_retries_only_failed_session_after_restart(self):
+        from unittest.mock import AsyncMock
+
+        from astrbot_plugin_aihot.client import AihotError
+        from astrbot_plugin_aihot.watch_monitor import SelectedWatchMonitor
+
+        client = AsyncMock()
+        client.get_selected_snapshot.return_value = {
+            "cursor": "start",
+            "hasMore": False,
+        }
+        changes = [
+            {"op": "upsert", "item": {"id": str(i), "title": "DeepSeek"}}
+            for i in range(13)
+        ]
+        client.get_selected_changes.side_effect = lambda cursor, limit: {
+            "cursor": "end",
+            "hasMore": False,
+            "changes": changes if cursor == "start" else [],
+        }
+        save = AsyncMock()
+        card = AsyncMock(side_effect=[True, True, AihotError("offline"), True, True])
+        monitor = SelectedWatchMonitor(
+            client,
+            load_state=AsyncMock(),
+            save_state=save,
+            delete_state=AsyncMock(),
+            send=self.send,
+            send_card=card,
+            logger=self.logger,
+        )
+        self.monitors.append(monitor)
+        for target in ("ok", "offline"):
+            await monitor.add_rules(target, keywords=["DeepSeek"])
+        with self.assertRaises(AihotError):
+            await monitor.poll()
+        await monitor.close()
+        monitor._load_state.return_value = save.call_args.args[1]
+        await monitor.restore()
+        await monitor.poll()
+        self.assertEqual(
+            [(c.args[0], len(c.args[1])) for c in card.await_args_list],
+            [("ok", 12), ("ok", 1), ("offline", 12), ("offline", 12), ("offline", 1)],
+        )
+
     async def test_weekly_monthly_push_watch_command_and_card_render_with_fallback(
         self,
     ):
+        from datetime import datetime, timedelta
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
+        from zoneinfo import ZoneInfo
 
         from astrbot.api.event.filter import PermissionType, PermissionTypeFilter
         from astrbot.core.star.star_handler import star_handlers_registry
@@ -1747,14 +1800,29 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         plugin._client.get_hot_topics = AsyncMock(
             return_value={"count": 1, "items": [{"rank": 1, "title": "Hot 1"}]}
         )
+        last_week = datetime.now(ZoneInfo("Asia/Shanghai")) - timedelta(weeks=1)
+        plugin._sleep = AsyncMock()
         plugin._client.get_latest_weekly = AsyncMock(
-            return_value={"report": {"week": "2026-W50", "headline": "Weekly H"}}
+            side_effect=[
+                {"report": {"week": "2000-W01"}},
+                {
+                    "report": {
+                        "week": last_week.strftime("%G-W%V"),
+                        "headline": "Weekly H",
+                    }
+                },
+            ]
         )
         plugin._client.get_latest_monthly = AsyncMock(
             return_value={"report": {"month": "2026-12", "headline": "Monthly H"}}
         )
         plugin._client.get_selected_snapshot = AsyncMock(
-            return_value={"schemaVersion": 1, "cursor": "c0", "items": []}
+            return_value={
+                "schemaVersion": 1,
+                "cursor": "c0",
+                "items": [],
+                "hasMore": False,
+            }
         )
 
         handlers = star_handlers_registry.get_handlers_by_module_name(
@@ -1777,8 +1845,8 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("每周周报推送", on_reply)
             self.assertIn("每月月报推送", on_reply)
             self.assertEqual(len(cron.added), 2)
-            self.assertEqual(cron.added[0]["cron_expression"], "0 8 * * mon")
-            self.assertEqual(cron.added[1]["cron_expression"], "0 8 1 * *")
+            self.assertEqual(cron.added[0]["cron_expression"], "5 10 * * mon")
+            self.assertEqual(cron.added[1]["cron_expression"], "35 10 1 * *")
             self.assertEqual(plugin.kv[WEEKLY_PUSH_TARGETS_KV], ["tg:Group:1"])
             self.assertEqual(plugin.kv[MONTHLY_PUSH_TARGETS_KV], ["tg:Group:1"])
 
@@ -1788,6 +1856,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
 
             # Card render on weekly push & interactive command.
             await plugin._run_weekly_push()
+            plugin._sleep.assert_awaited_once()
             self.assertEqual(len(sent_messages), 1)
             self.assertTrue(
                 any(type(c).__name__ == "Image" for c in sent_messages[0][1].chain)

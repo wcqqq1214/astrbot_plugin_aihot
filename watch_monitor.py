@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterable
 from datetime import UTC, datetime
+from itertools import batched
 
 from .client import (
     HOURLY_LIMIT_STATUSES,
@@ -52,7 +53,7 @@ def _parse_state(raw: object) -> dict | None:
     subscriptions = raw.get("subscriptions")
     if not isinstance(subscriptions, dict):
         return None
-    parsed: dict[str, dict[str, list[str]]] = {}
+    parsed = {}
     for target, sub in subscriptions.items():
         if not isinstance(target, str) or not target.strip():
             return None
@@ -74,6 +75,7 @@ def _parse_state(raw: object) -> dict | None:
         if not clean_kw and not clean_cat:
             continue
         parsed[target] = {
+            "cursor": sub.get("cursor", cursor),
             "keywords": list(dict.fromkeys(clean_kw)),
             "categories": list(dict.fromkeys(clean_cat)),
         }
@@ -81,12 +83,12 @@ def _parse_state(raw: object) -> dict | None:
         return None
     return {
         "version": WATCH_STATE_VERSION,
-        "cursor": cursor.strip() if isinstance(cursor, str) else None,
+        "cursor": cursor,
         "subscriptions": parsed,
     }
 
 
-def _match_item(item: dict, sub: dict[str, list[str]]) -> list[str]:
+def _match_item(item: dict, sub: dict) -> list[str]:
     """Return matched rule labels for one item against one session's rules."""
 
     reasons: list[str] = []
@@ -243,28 +245,17 @@ class SelectedWatchMonitor:
                 self._start()
                 return [], []
 
-            cursor = self.cursor
-            if not cursor:
-                snapshot = await self.client.get_selected_snapshot(
-                    fields="default", limit=1
-                )
-                cursor = str(snapshot["cursor"]).strip()
-
+            cursor = self.cursor or await self._bootstrap()
             async with self._state_lock:
-                subscriptions = {
-                    t: {
-                        "keywords": list(sub.get("keywords", [])),
-                        "categories": list(sub.get("categories", [])),
-                    }
-                    for t, sub in (self.state or {}).get("subscriptions", {}).items()
+                subscriptions = dict((self.state or {}).get("subscriptions", {}))
+                subscriptions[target] = {
+                    "keywords": existing_kw + added_kw,
+                    "categories": existing_cat + added_cat,
+                    "cursor": subscriptions.get(target, {}).get("cursor", cursor),
                 }
-                current = subscriptions.get(target, {"keywords": [], "categories": []})
-                current["keywords"].extend(added_kw)
-                current["categories"].extend(added_cat)
-                subscriptions[target] = current
                 state = {
                     "version": WATCH_STATE_VERSION,
-                    "cursor": (self.state or {}).get("cursor") or cursor,
+                    "cursor": cursor,
                     "subscriptions": subscriptions,
                 }
                 await self._save_state(WATCH_STATE_KV, state)
@@ -308,14 +299,8 @@ class SelectedWatchMonitor:
                 await self.close()
 
             async with self._state_lock:
-                subscriptions = {
-                    t: {
-                        "keywords": list(sub.get("keywords", [])),
-                        "categories": list(sub.get("categories", [])),
-                    }
-                    for t, sub in (self.state or {}).get("subscriptions", {}).items()
-                }
-                cur = subscriptions.get(target, {"keywords": [], "categories": []})
+                subscriptions = dict(self.state["subscriptions"])
+                cur = dict(subscriptions[target])
                 cur["keywords"] = [k for k in cur["keywords"] if k not in removed_kw]
                 cur["categories"] = [
                     c for c in cur["categories"] if c not in removed_cat
@@ -326,11 +311,7 @@ class SelectedWatchMonitor:
                     subscriptions.pop(target, None)
 
                 if subscriptions:
-                    state = {
-                        "version": WATCH_STATE_VERSION,
-                        "cursor": (self.state or {}).get("cursor"),
-                        "subscriptions": subscriptions,
-                    }
+                    state = {**self.state, "subscriptions": subscriptions}
                     await self._save_state(WATCH_STATE_KV, state)
                     self.state = state
                 else:
@@ -356,20 +337,10 @@ class SelectedWatchMonitor:
             if self.targets == [target]:
                 await self.close()
             async with self._state_lock:
-                subscriptions = {
-                    t: {
-                        "keywords": list(sub.get("keywords", [])),
-                        "categories": list(sub.get("categories", [])),
-                    }
-                    for t, sub in (self.state or {}).get("subscriptions", {}).items()
-                    if t != target
-                }
+                subscriptions = dict(self.state["subscriptions"])
+                del subscriptions[target]
                 if subscriptions:
-                    state = {
-                        "version": WATCH_STATE_VERSION,
-                        "cursor": (self.state or {}).get("cursor"),
-                        "subscriptions": subscriptions,
-                    }
+                    state = {**self.state, "subscriptions": subscriptions}
                     await self._save_state(WATCH_STATE_KV, state)
                     self.state = state
                 else:
@@ -377,19 +348,15 @@ class SelectedWatchMonitor:
                     self.state = None
             return True
 
-    async def _update_cursor(self, cursor: str) -> None:
-        async with self._state_lock:
-            if not self.state or not self.state.get("subscriptions"):
-                return
-            if self.state.get("cursor") == cursor:
-                return
-            state = {
-                "version": WATCH_STATE_VERSION,
-                "cursor": cursor,
-                "subscriptions": self.state["subscriptions"],
-            }
-            await self._save_state(WATCH_STATE_KV, state)
-            self.state = state
+    async def _bootstrap(self) -> str:
+        # Keep default fields so subsequent changes include searchable summaries.
+        page = await self.client.get_selected_snapshot(fields="default", limit=1000)
+        cursor = page["cursor"]
+        while page["hasMore"]:
+            page = await self.client.get_selected_snapshot(
+                fields="default", limit=1000, page=page["nextPage"]
+            )
+        return cursor
 
     async def poll(self) -> None:
         """Fetch incremental selected changes and notify matching sessions."""
@@ -404,89 +371,85 @@ class SelectedWatchMonitor:
             self.last_success_at = datetime.now(UTC)
 
     async def _poll(self) -> None:
-        if not self.targets:
-            return
-        cursor = self.cursor
-        if not cursor:
-            snapshot = await self.client.get_selected_snapshot(
-                fields="default", limit=1
-            )
-            await self._update_cursor(str(snapshot["cursor"]).strip())
-            return
+        groups = {}
+        for target, sub in (self.state or {}).get("subscriptions", {}).items():
+            groups.setdefault(sub["cursor"], {})[target] = sub
 
-        upserts_by_id: dict[str, dict] = {}
-        new_cursor = cursor
-        for _ in range(MAX_CHANGES_PAGES_PER_POLL):
+        failures = []
+        for cursor, subscriptions in groups.items():
             try:
-                page = await self.client.get_selected_changes(new_cursor, limit=100)
-            except AihotAPIError as exc:
-                if exc.status == 409:
-                    self._logger.warning(
-                        "AI HOT watch cursor expired (409); re-bootstrapping snapshot."
-                    )
-                    snapshot = await self.client.get_selected_snapshot(
-                        fields="default", limit=1
-                    )
-                    await self._update_cursor(str(snapshot["cursor"]).strip())
-                    return
-                raise
-            for change in page.get("changes", []):
-                if not isinstance(change, dict) or change.get("op") != "upsert":
-                    continue
-                item = change.get("item")
-                if not isinstance(item, dict):
-                    continue
-                item_id = str(item.get("id") or "")
-                if item_id:
-                    upserts_by_id[item_id] = item
-                else:
-                    upserts_by_id[f"_anon_{len(upserts_by_id)}"] = item
-            next_cursor = str(page.get("cursor") or "").strip()
-            if not next_cursor or next_cursor == new_cursor:
-                if next_cursor:
-                    new_cursor = next_cursor
-                break
-            new_cursor = next_cursor
-            if not page.get("hasMore"):
-                break
-
-        items = list(upserts_by_id.values())
-        subscriptions = dict((self.state or {}).get("subscriptions", {}))
-        failures: list[BaseException] = []
-
-        if items:
+                new_cursor, items = await self._changes(cursor)
+            except AihotError as exc:
+                failures.append(exc)
+                continue
+            completed = {}
             for target, sub in subscriptions.items():
-                if target not in self.targets:
-                    continue
-                matches: list[tuple[dict, list[str]]] = []
-                for item in items:
-                    reasons = _match_item(item, sub)
-                    if reasons:
-                        matches.append((item, reasons))
-                if not matches:
-                    continue
+                matches = [
+                    (item, reasons)
+                    for item in items
+                    if (reasons := _match_item(item, sub))
+                ]
                 try:
-                    if self._send_card is not None and await self._send_card(
-                        target, matches
-                    ):
-                        continue
-                    text = format_watch_alert(
-                        matches, show_links=self._show_links_for_target(target)
-                    )
-                    for chunk in split_message(
-                        text, self._max_chars_for_target(target)
-                    ):
-                        delivered = await self._send(target, chunk)
-                        if delivered is False:
-                            raise AihotError(
-                                "No platform accepted the selected watch alert"
-                            )
-                except Exception as exc:  # noqa: BLE001 - continue delivering other targets
+                    for batch in batched(matches, 12):
+                        active = (self.state or {}).get("subscriptions", {})
+                        if active.get(target) is not sub:
+                            break
+                        page = list(batch)
+                        if self._send_card and await self._send_card(target, page):
+                            continue
+                        text = format_watch_alert(
+                            page, show_links=self._show_links_for_target(target)
+                        )
+                        for chunk in split_message(
+                            text, self._max_chars_for_target(target)
+                        ):
+                            if await self._send(target, chunk) is False:
+                                raise AihotError(
+                                    "No platform accepted the selected watch alert"
+                                )
+                except Exception as exc:  # noqa: BLE001 - isolate delivery failures
                     self._logger.warning(
                         "AI HOT watch alert to %s failed: %s", target, exc
                     )
                     failures.append(exc)
+                    continue
+                if cursor != new_cursor:
+                    completed[target] = sub
 
-        await self._update_cursor(new_cursor)
+            async with self._state_lock:
+                current = dict((self.state or {}).get("subscriptions", {}))
+                updates = {
+                    t: {**sub, "cursor": new_cursor}
+                    for t, sub in completed.items()
+                    if current.get(t) is sub
+                }
+                if updates:
+                    state = {**self.state, "subscriptions": current | updates}
+                    if cursor == self.cursor or self.cursor not in groups:
+                        state["cursor"] = new_cursor
+                    await self._save_state(WATCH_STATE_KV, state)
+                    self.state = state
         if failures:
             raise failures[0]
+
+    async def _changes(self, cursor: str | None) -> tuple[str, list[dict]]:
+        if not cursor:
+            return await self._bootstrap(), []
+        items = {}
+        for _ in range(MAX_CHANGES_PAGES_PER_POLL):
+            try:
+                page = await self.client.get_selected_changes(cursor, limit=100)
+            except AihotAPIError as exc:
+                if exc.status != 409:
+                    raise
+                return await self._bootstrap(), []
+            for change in page["changes"]:
+                if change["op"] == "remove":
+                    items.pop(change["id"], None)
+                elif change["op"] == "upsert":
+                    item = change["item"]
+                    items[item["id"]] = item
+            cursor = page["cursor"]
+            if not page["hasMore"]:
+                break
+        return cursor, list(items.values())

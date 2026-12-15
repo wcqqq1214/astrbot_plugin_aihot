@@ -232,9 +232,8 @@ def format_watch_alert(
 
     if not matches:
         return "AI HOT：当前没有命中订阅规则的新动态。"
-    visible = min(MAX_ITEMS_PER_REPLY, len(matches))
     lines = ["【AI HOT 动态雷达：命中订阅】"]
-    for i, (item, reasons) in enumerate(matches[:visible], 1):
+    for i, (item, reasons) in enumerate(matches, 1):
         lines.append(f"{i}. {_clip(item.get('title')) or '（无标题）'}")
         summary = _clip(item.get("summary"), 300)
         if summary:
@@ -258,7 +257,8 @@ def format_watch_alert(
         if meta:
             lines.append("   - " + "｜".join(meta))
         _append_links(lines, item, primary_label="详情", show_links=show_links)
-    return _finish(lines, omitted=len(matches) - visible, show_links=show_links)
+    lines.append("\n" + (ATTR_TEXT if show_links else ATTR_TEXT_NO_LINK))
+    return "\n".join(lines)
 
 
 def format_hot_topics(data: dict, *, show_links: bool = True) -> str:
