@@ -176,6 +176,7 @@ class AihotClientBehaviorTests(unittest.IsolatedAsyncioTestCase):
         try:
             agent = api._http.headers["user-agent"]
             self.assertTrue(agent.startswith("astrbot_plugin_aihot (+https://github"))
+            self.assertEqual(api._http.headers.get("accept-encoding"), "gzip")
         finally:
             await api.close()
 
@@ -489,6 +490,157 @@ class AihotClientBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 "/api/v1/stories/x%3Flimit%3D100",
             ],
         )
+
+    async def test_hourly_limit_566_567_skips_retries_and_uses_stale_cache(
+        self,
+    ) -> None:
+        for status in (566, 567):
+            with self.subTest(status=status):
+                self.calls = 0
+                self.sleeps.clear()
+
+                def handler(request: httpx.Request, status=status) -> httpx.Response:
+                    self.calls += 1
+                    if self.calls == 1:
+                        return httpx.Response(
+                            200,
+                            json={"items": [{"id": "cached"}]},
+                            headers={"cache-control": "s-maxage=0, stale-if-error=60"},
+                            request=request,
+                        )
+                    return httpx.Response(
+                        status, json={"code": "hourly_limit"}, request=request
+                    )
+
+                api = await self._client(handler)
+                try:
+                    await api.get_hot_topics()
+                    self._age_cache(api, 1)
+                    self.assertEqual(
+                        await api.get_hot_topics(), {"items": [{"id": "cached"}]}
+                    )
+                finally:
+                    await api.close()
+                self.assertEqual(self.calls, 2)
+                self.assertEqual(self.sleeps, [])
+
+        self.calls = 0
+        self.sleeps.clear()
+        api = await self._client(
+            lambda request: (
+                setattr(self, "calls", self.calls + 1),
+                httpx.Response(566, json={"code": "hourly_limit"}, request=request),
+            )[1]
+        )
+        try:
+            with self.assertRaises(client.AihotAPIError) as ctx:
+                await api.get_hot_topics()
+            self.assertEqual(ctx.exception.status, 566)
+        finally:
+            await api.close()
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(self.sleeps, [])
+
+    async def test_multi_provider_resets_route_validate_and_enforce_freshness(
+        self,
+    ) -> None:
+        paths: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            paths.append(request.url.path)
+            return httpx.Response(
+                200,
+                json={"schemaVersion": 1, "events": []},
+                headers={"cache-control": "s-maxage=0"},
+                request=request,
+            )
+
+        api = await self._client(handler)
+        try:
+            for alias, expected_path, expected_recent in (
+                ("codex", "/api/v1/codex-resets", "/api/v1/codex-resets/recent"),
+                ("claude", "/api/v1/claude-resets", "/api/v1/claude-resets/recent"),
+                (
+                    "ag",
+                    "/api/v1/antigravity-resets",
+                    "/api/v1/antigravity-resets/recent",
+                ),
+                (
+                    "grok-bot",
+                    "/api/v1/grok-bot-resets",
+                    "/api/v1/grok-bot-resets/recent",
+                ),
+            ):
+                await api.get_resets(alias)
+                await api.get_resets(alias)
+                await api.get_recent_resets(alias)
+                await api.get_recent_resets(alias)
+                self.assertIn(expected_path, paths)
+                self.assertIn(expected_recent, paths)
+            self.assertEqual(len(paths), 8)
+            with self.assertRaises(ValueError):
+                await api.get_resets("unknown")
+        finally:
+            await api.close()
+
+    async def test_selected_snapshot_and_changes_validate_payloads(self) -> None:
+        paths: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            paths.append(str(request.url).removeprefix(client.BASE_URL))
+            if request.url.path.endswith("/snapshot"):
+                return httpx.Response(
+                    200,
+                    json={"schemaVersion": 1, "cursor": "cur-1", "items": []},
+                    request=request,
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "schemaVersion": 1,
+                    "cursor": "cur-2",
+                    "hasMore": False,
+                    "changes": [],
+                },
+                request=request,
+            )
+
+        api = await self._client(handler)
+        try:
+            snap = await api.get_selected_snapshot(fields="minimal", limit=10)
+            self.assertEqual(snap["cursor"], "cur-1")
+            changes = await api.get_selected_changes("cur-1", limit=50)
+            self.assertEqual(changes["cursor"], "cur-2")
+            for call in (
+                lambda: api.get_selected_snapshot(fields="bad"),
+                lambda: api.get_selected_snapshot(limit=1001),
+                lambda: api.get_selected_changes("  "),
+                lambda: api.get_selected_changes("cur", limit=101),
+            ):
+                with self.assertRaises(ValueError):
+                    await call()
+        finally:
+            await api.close()
+        self.assertEqual(
+            paths,
+            [
+                "/api/v1/selected/snapshot?fields=minimal&limit=10",
+                "/api/v1/selected/changes?cursor=cur-1&limit=50",
+            ],
+        )
+
+        bad_api = await self._client(
+            lambda request: httpx.Response(
+                200, json={"schemaVersion": 1, "items": []}, request=request
+            )
+        )
+        try:
+            with self.assertRaises(client.AihotDataError):
+                await bad_api.get_selected_snapshot()
+            with self.assertRaises(client.AihotDataError):
+                await bad_api.get_selected_changes("c1")
+        finally:
+            await bad_api.close()
 
 
 if __name__ == "__main__":

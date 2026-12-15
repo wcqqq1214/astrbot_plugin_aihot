@@ -21,34 +21,58 @@ from astrbot.api.event.filter import CustomFilter, PermissionType
 from astrbot.api.star import Context, Star
 from astrbot.core.star.filter.command import GreedyStr
 
+from .card_renderer import (
+    CARD_RENDER_OPTIONS,
+    CARD_TEMPLATE_HTML,
+    build_all_resets_card,
+    build_daily_card,
+    build_hot_topics_card,
+    build_period_card,
+    build_reset_card,
+    build_watch_alert_card,
+)
 from .client import (
+    HOURLY_LIMIT_STATUSES,
+    RESET_PROVIDER_ORDER,
+    RESET_PROVIDERS,
     AihotAPIError,
     AihotClient,
     AihotDataError,
     AihotError,
+    normalize_reset_provider,
     story_id_from_link,
 )
 from .formatter import (
     ATTR_TEXT,
+    CATEGORY_LABELS,
     MAX_ITEMS_PER_REPLY,
+    MAX_MESSAGE_CHARS,
+    format_all_latest_resets,
     format_dailies_index,
     format_daily,
     format_hot_topics,
     format_items,
-    format_latest_codex_reset,
+    format_latest_reset,
     format_period_index,
     format_period_report,
     format_story,
+    split_message,
 )
 from .reset_monitor import POLL_SECONDS, ResetMonitor
+from .watch_monitor import WATCH_POLL_SECONDS, SelectedWatchMonitor
 
 PUSH_JOB_ID = "aihot_daily_push"
 PUSH_TARGETS_KV = "aihot_push_targets"
+WEEKLY_PUSH_JOB_ID = "aihot_weekly_push"
+WEEKLY_PUSH_TARGETS_KV = "aihot_weekly_push_targets"
+MONTHLY_PUSH_JOB_ID = "aihot_monthly_push"
+MONTHLY_PUSH_TARGETS_KV = "aihot_monthly_push_targets"
 # Single-target key used by releases up to 1.0.3; migrated on start-up.
 LEGACY_PUSH_TARGET_KV = "aihot_push_target"
 DEFAULT_PUSH_TIME = "08:00"
 DEFAULT_PUSH_TZ = "Asia/Shanghai"
 POLL_MINUTES = POLL_SECONDS // 60
+WATCH_POLL_MINUTES = WATCH_POLL_SECONDS // 60
 # Upper bound for a chat command waiting on AI HOT.  The shared request keeps
 # honouring Retry-After in the background and fills the cache for later.
 INTERACTIVE_TIMEOUT_SECONDS = 20.0
@@ -59,6 +83,52 @@ MAX_COOLDOWN_ENTRIES = 1024
 # Adapters whose send_by_session only delivers in some scenes (AstrBot skips
 # channel sends without a recently cached message ID).
 PROACTIVE_LIMITED_PLATFORMS = frozenset({"qq_official", "qq_official_webhook"})
+LINK_RESTRICTED_PLATFORMS = PROACTIVE_LIMITED_PLATFORMS
+PLATFORM_MESSAGE_LIMITS: dict[str, int] = {
+    "discord": 1900,
+    "telegram": 3900,
+    "qq_official": 3800,
+    "qq_official_webhook": 3800,
+    "wecom": 2000,
+    "wecom_ai_bot": 2000,
+    "dingtalk": 3800,
+}
+
+_ITEMS_CATEGORY_ALIASES: dict[str, str] = {
+    "ai-models": "ai-models",
+    "model": "ai-models",
+    "models": "ai-models",
+    "模型": "ai-models",
+    "ai-products": "ai-products",
+    "product": "ai-products",
+    "products": "ai-products",
+    "产品": "ai-products",
+    "industry": "industry",
+    "产业": "industry",
+    "行业": "industry",
+    "paper": "paper",
+    "papers": "paper",
+    "论文": "paper",
+    "tip": "tip",
+    "tips": "tip",
+    "技巧": "tip",
+    "opinion": "opinion",
+    "opinions": "opinion",
+    "观点": "opinion",
+}
+_ITEMS_WINDOW_ALIASES: dict[str, str] = {
+    "24h": "24h",
+    "24小时": "24h",
+    "1d": "24h",
+    "today": "24h",
+    "今日": "24h",
+    "今天": "24h",
+    "7d": "7d",
+    "7天": "7d",
+    "week": "7d",
+    "本周": "7d",
+}
+_WINDOW_LABELS = {"24h": "24h", "7d": "7 天"}
 # Daily reports are dated on the Asia/Shanghai calendar and published around
 # 08:00.  A push that fires before publication re-checks for a while before
 # falling back to the newest report.
@@ -87,10 +157,133 @@ def _beijing_clock(moment: datetime | None) -> str:
     return moment.astimezone(ZoneInfo(DAILY_TIMEZONE)).strftime("%Y-%m-%d %H:%M")
 
 
+def _parse_items_args(raw: object) -> tuple[int, str | None, str]:
+    """Parse optional count, category and time window tokens in any order."""
+
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw, None, "7d"
+    text = str(raw or "").strip()
+    if not text:
+        return 10, None, "7d"
+    limit: int | None = None
+    category: str | None = None
+    window: str | None = None
+    for token in text.split():
+        lower = token.lower()
+        if lower.lstrip("+-").isdigit():
+            if limit is not None:
+                raise ValueError("只能指定一个数量参数")
+            limit = int(lower)
+        elif lower in _ITEMS_CATEGORY_ALIASES:
+            if category is not None:
+                raise ValueError("只能指定一个分类参数")
+            category = _ITEMS_CATEGORY_ALIASES[lower]
+        elif lower in _ITEMS_WINDOW_ALIASES:
+            if window is not None:
+                raise ValueError("只能指定一个时间窗口（24h/7d）")
+            window = _ITEMS_WINDOW_ALIASES[lower]
+        else:
+            raise ValueError(
+                f"无法识别的筛选参数“{token}”；"
+                "分类可选：模型/产品/产业/论文/技巧/观点，窗口可选：24h/7d"
+            )
+    return (10 if limit is None else limit), category, window or "7d"
+
+
+def _parse_reset_providers(
+    tokens: list[str], *, default_all_on_empty: bool = False
+) -> list[str] | None:
+    """Parse reset provider arguments; returns None when empty and unrestricted."""
+
+    if not tokens:
+        return None if default_all_on_empty else ["codex"]
+    selected: set[str] = set()
+    for token in tokens:
+        if token.strip().lower() == "all":
+            return list(RESET_PROVIDER_ORDER)
+        selected.add(normalize_reset_provider(token))
+    return [provider for provider in RESET_PROVIDER_ORDER if provider in selected]
+
+
+def _provider_names(providers: list[str]) -> str:
+    return "、".join(RESET_PROVIDERS[p]["name"] for p in providers)
+
+
+_PUSH_KIND_ORDER = ("daily", "weekly", "monthly")
+_PUSH_KIND_LABELS = {
+    "daily": "每日推送",
+    "weekly": "每周周报推送",
+    "monthly": "每月月报推送",
+}
+_PUSH_KIND_ALIASES: dict[str, str] = {
+    "daily": "daily",
+    "day": "daily",
+    "日报": "daily",
+    "每日": "daily",
+    "weekly": "weekly",
+    "week": "weekly",
+    "周报": "weekly",
+    "每周": "weekly",
+    "monthly": "monthly",
+    "month": "monthly",
+    "月报": "monthly",
+    "每月": "monthly",
+}
+
+
+def _parse_push_kinds(
+    tokens: list[str], *, default: list[str] | None
+) -> list[str] | None:
+    if not tokens:
+        return default
+    selected: set[str] = set()
+    for token in tokens:
+        lower = token.strip().lower()
+        if lower in ("all", "全部"):
+            return list(_PUSH_KIND_ORDER)
+        kind = _PUSH_KIND_ALIASES.get(lower)
+        if kind is None:
+            raise ValueError(
+                "不支持的推送类型，可选：daily（日报）、weekly（周报）、monthly（月报）、all"
+            )
+        selected.add(kind)
+    return [k for k in _PUSH_KIND_ORDER if k in selected]
+
+
+def _parse_watch_rules(tokens: list[str]) -> tuple[list[str], list[str]]:
+    keywords: list[str] = []
+    categories: list[str] = []
+    for raw_token in tokens:
+        token = raw_token.strip()
+        if not token:
+            continue
+        lower = token.lower()
+        if lower.startswith(("category:", "cat:", "分类:", "分类：")):
+            cat_raw = token.split(":", 1)[-1].split("：", 1)[-1].strip().lower()
+            cat = _ITEMS_CATEGORY_ALIASES.get(cat_raw)
+            if cat is None:
+                raise ValueError(
+                    f"无法识别的分类“{cat_raw}”，可选：模型/产品/产业/论文/技巧/观点"
+                )
+            if cat not in categories:
+                categories.append(cat)
+        elif lower.startswith(("kw:", "keyword:", "关键词:", "关键词：")):
+            kw = token.split(":", 1)[-1].split("：", 1)[-1].strip()
+            if kw:
+                keywords.append(kw)
+        elif lower in _ITEMS_CATEGORY_ALIASES:
+            cat = _ITEMS_CATEGORY_ALIASES[lower]
+            if cat not in categories:
+                categories.append(cat)
+        else:
+            keywords.append(token)
+    return keywords, categories
+
+
 def _help_text() -> str:
     return (
         "AI HOT 指令：\n"
-        "· /aihot items [数量] 最新动态\n"
+        "· /aihot items [分类] [24h|7d] [数量] 最新动态（分类：模型/产品/产业/论文/技巧/观点）\n"
         "· /aihot hot 热点榜\n"
         "· /aihot daily [YYYY-MM-DD] 日报\n"
         "· /aihot dailies [数量] 日报索引\n"
@@ -100,11 +293,12 @@ def _help_text() -> str:
         "· /aihot monthlies [数量] 月报索引\n"
         "· /aihot story <名次|publicId|链接> 事件详情\n"
         "· /aihot search <关键词> 关键词搜索\n"
-        "· /aihot reset 最新 Codex 重置/发卡状态\n"
-        "· /aihot resetwatch on/off/status/clear 重置监控（管理员）\n"
-        "· /aihot push on/off/status/clear 实验性每日推送（管理员）\n"
-        "\n推送需在目标会话执行 push on，可为多个会话分别开启；clear 清空全部。"
-        f"\n重置监控每 {POLL_MINUTES} 分钟检查，可为多个会话分别开启，首次开启不推送历史。"
+        "· /aihot reset [codex|claude|antigravity|grok|all] 最新重置/发卡状态\n"
+        "· /aihot resetwatch on/off [源...|all]|status|clear 重置监控（管理员）\n"
+        "· /aihot watch add/remove/off/status/clear <关键词|分类> 动态雷达（管理员）\n"
+        "· /aihot push on/off/status/clear [daily|weekly|monthly|all] 定时推送（管理员）\n"
+        "\n推送需在目标会话执行 push on，可分别开启日报/周报/月报；clear 清空全部。"
+        f"\n重置监控每 {POLL_MINUTES} 分钟检查，动态雷达每 {WATCH_POLL_MINUTES} 分钟增量追踪。"
         "\n" + ATTR_TEXT
     )
 
@@ -129,22 +323,48 @@ class AihotPlugin(Star):
         return event.plain_result(_help_text())
 
     @_aihot_group.command("items")
-    async def _aihot_items(self, event: AstrMessageEvent, limit: int = 10):
+    async def _aihot_items(self, event: AstrMessageEvent, args: GreedyStr):
         show = self._show_limit()
-        # Fetch only what one reply can show; 0 still fails API validation.
-        fetch = min(limit, show)
+        show_links = self._show_links_for_event(event)
+        state: dict[str, object] = {"limit": 10, "title": "AI HOT 动态"}
+
+        async def fetch():
+            limit, category, window = _parse_items_args(args)
+            # Fetch only what one reply can show; 0 still fails API validation.
+            fetch_limit = min(limit, show)
+            filters: list[str] = []
+            if category:
+                filters.append(CATEGORY_LABELS.get(category, category))
+            if window != "7d":
+                filters.append(_WINDOW_LABELS.get(window, window))
+            state["limit"] = limit
+            if filters:
+                state["title"] = f"AI HOT 动态（{'｜'.join(filters)}）"
+            return await self._client.get_items(
+                limit=fetch_limit, category=category, window=window
+            )
+
         return await self._run(
             event,
-            lambda: self._client.get_items(limit=fetch),
+            fetch,
             lambda data: format_items(
-                data, show, requested=limit, show_links=self._show_links()
+                data,
+                show,
+                requested=int(state["limit"]),  # type: ignore[arg-type]
+                title=str(state["title"]),
+                show_links=show_links,
             ),
         )
 
     @_aihot_group.command("hot")
     async def _aihot_hot(self, event: AstrMessageEvent):
         return await self._run(
-            event, self._client.get_hot_topics, self._renderer(format_hot_topics)
+            event,
+            self._client.get_hot_topics,
+            self._renderer(
+                format_hot_topics, show_links=self._show_links_for_event(event)
+            ),
+            card_builder=build_hot_topics_card,
         )
 
     @_aihot_group.command("daily")
@@ -156,7 +376,8 @@ class AihotPlugin(Star):
                 if date
                 else self._client.get_latest_daily()
             ),
-            self._renderer(format_daily),
+            self._renderer(format_daily, show_links=self._show_links_for_event(event)),
+            card_builder=build_daily_card,
         )
 
     @_aihot_group.command("dailies")
@@ -164,7 +385,9 @@ class AihotPlugin(Star):
         return await self._run(
             event,
             lambda: self._client.get_dailies(limit=limit),
-            self._renderer(format_dailies_index),
+            self._renderer(
+                format_dailies_index, show_links=self._show_links_for_event(event)
+            ),
         )
 
     @_aihot_group.command("weekly")
@@ -176,7 +399,15 @@ class AihotPlugin(Star):
                 if week
                 else self._client.get_latest_weekly()
             ),
-            self._renderer(format_period_report, kind="周报", period_key="week"),
+            self._renderer(
+                format_period_report,
+                kind="周报",
+                period_key="week",
+                show_links=self._show_links_for_event(event),
+            ),
+            card_builder=lambda data: build_period_card(
+                data, kind="周报", period_key="week"
+            ),
         )
 
     @_aihot_group.command("weeklies")
@@ -184,7 +415,12 @@ class AihotPlugin(Star):
         return await self._run(
             event,
             lambda: self._client.get_weeklies(limit=limit),
-            self._renderer(format_period_index, kind="周报", period_key="week"),
+            self._renderer(
+                format_period_index,
+                kind="周报",
+                period_key="week",
+                show_links=self._show_links_for_event(event),
+            ),
         )
 
     @_aihot_group.command("monthly")
@@ -196,7 +432,15 @@ class AihotPlugin(Star):
                 if month
                 else self._client.get_latest_monthly()
             ),
-            self._renderer(format_period_report, kind="月报", period_key="month"),
+            self._renderer(
+                format_period_report,
+                kind="月报",
+                period_key="month",
+                show_links=self._show_links_for_event(event),
+            ),
+            card_builder=lambda data: build_period_card(
+                data, kind="月报", period_key="month"
+            ),
         )
 
     @_aihot_group.command("monthlies")
@@ -204,7 +448,12 @@ class AihotPlugin(Star):
         return await self._run(
             event,
             lambda: self._client.get_monthlies(limit=limit),
-            self._renderer(format_period_index, kind="月报", period_key="month"),
+            self._renderer(
+                format_period_index,
+                kind="月报",
+                period_key="month",
+                show_links=self._show_links_for_event(event),
+            ),
         )
 
     @_aihot_group.command("story")
@@ -212,7 +461,11 @@ class AihotPlugin(Star):
         async def fetch():
             return await self._client.get_story(await self._resolve_story_id(public_id))
 
-        return await self._run(event, fetch, self._renderer(format_story))
+        return await self._run(
+            event,
+            fetch,
+            self._renderer(format_story, show_links=self._show_links_for_event(event)),
+        )
 
     async def _resolve_story_id(self, arg: str) -> str:
         """Accept a publicId, a hot-board rank (1-10) or a story page link."""
@@ -238,12 +491,13 @@ class AihotPlugin(Star):
     @_aihot_group.command("search")
     async def _aihot_search(self, event: AstrMessageEvent, keyword: GreedyStr):
         show = self._show_limit()
+        show_links = self._show_links_for_event(event)
 
         def _search_formatter(data: dict) -> str:
             if not (data.get("items") or []):
                 return f"AI HOT：没有找到与“{keyword}”相关的动态。"
             return format_items(
-                data, show, title=f"搜索“{keyword}”", show_links=self._show_links()
+                data, show, title=f"搜索“{keyword}”", show_links=show_links
             )
 
         return await self._run(
@@ -254,31 +508,100 @@ class AihotPlugin(Star):
 
     @_aihot_group.command("push")
     @filter.permission_type(PermissionType.ADMIN)
-    async def _aihot_push(self, event: AstrMessageEvent, action: str = "status"):
+    async def _aihot_push(self, event: AstrMessageEvent, args: GreedyStr):
         target = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        tokens = str(args or "").split()
+        action = tokens[0].lower() if tokens else "status"
+        kind_tokens = tokens[1:]
         if action == "status":
             return event.plain_result(self._push_status_text(target))
-        async with self._push_lock:
-            if action == "on":
-                return event.plain_result(await self._push_on(event, target))
-            if action == "off":
-                return event.plain_result(await self._push_off(target))
-            if action == "clear":
-                return event.plain_result(await self._push_clear())
+        try:
+            async with self._push_lock:
+                if action == "on":
+                    kinds = _parse_push_kinds(kind_tokens, default=["daily"])
+                    assert kinds is not None
+                    if kinds == ["daily"]:
+                        return event.plain_result(await self._push_on(event, target))
+                    return event.plain_result(
+                        await self._push_on_kinds(event, target, kinds)
+                    )
+                if action == "off":
+                    kinds = _parse_push_kinds(kind_tokens, default=None)
+                    if (
+                        kinds is None
+                        and not self._weekly_push_targets
+                        and not self._monthly_push_targets
+                    ) or kinds == ["daily"]:
+                        return event.plain_result(await self._push_off(target))
+                    return event.plain_result(await self._push_off_kinds(target, kinds))
+                if action == "clear":
+                    kinds = _parse_push_kinds(kind_tokens, default=None)
+                    if (
+                        kinds is None
+                        and not self._weekly_push_targets
+                        and not self._monthly_push_targets
+                    ):
+                        return event.plain_result(await self._push_clear())
+                    return event.plain_result(await self._push_clear_kinds(kinds))
+        except ValueError as exc:
+            return event.plain_result(f"参数有误：{exc}")
         return event.plain_result(
-            "用法：/aihot push on 为本会话开启每日推送；off 关闭本会话；"
-            "status 查看状态；clear 清空所有推送会话。"
+            "用法：/aihot push on [daily|weekly|monthly|all] 开启推送；"
+            "off [类型] 关闭本会话；status 查看状态；clear [类型] 清空所有推送会话。"
         )
 
+    def _push_targets_for(self, kind: str) -> list[str]:
+        if kind == "daily":
+            return self._push_targets
+        if kind == "weekly":
+            return self._weekly_push_targets
+        return self._monthly_push_targets
+
+    def _set_push_targets_for(self, kind: str, targets: list[str]) -> None:
+        if kind == "daily":
+            self._push_targets = targets
+        elif kind == "weekly":
+            self._weekly_push_targets = targets
+        else:
+            self._monthly_push_targets = targets
+
+    def _push_kv_for(self, kind: str) -> str:
+        if kind == "daily":
+            return PUSH_TARGETS_KV
+        if kind == "weekly":
+            return WEEKLY_PUSH_TARGETS_KV
+        return MONTHLY_PUSH_TARGETS_KV
+
     def _push_status_text(self, target: str) -> str:
-        if not self._push_targets:
-            return "AI HOT 每日推送：未开启。"
         hh, mm, tz = self._push_schedule()
-        here = "已订阅" if target in self._push_targets else "未订阅"
-        return (
-            f"AI HOT 每日推送：已开启，共 {len(self._push_targets)} 个会话，"
-            f"本会话{here}；每天 {hh:02d}:{mm:02d}（{tz}）推送。"
-        )
+        if (
+            not self._push_targets
+            and not self._weekly_push_targets
+            and not self._monthly_push_targets
+        ):
+            return "AI HOT 每日推送：未开启。"
+        lines: list[str] = []
+        if self._push_targets:
+            here = "已订阅" if target in self._push_targets else "未订阅"
+            lines.append(
+                f"AI HOT 每日推送：已开启，共 {len(self._push_targets)} 个会话，"
+                f"本会话{here}；每天 {hh:02d}:{mm:02d}（{tz}）推送。"
+            )
+        elif not self._weekly_push_targets and not self._monthly_push_targets:
+            lines.append("AI HOT 每日推送：未开启。")
+        if self._weekly_push_targets:
+            here = "已订阅" if target in self._weekly_push_targets else "未订阅"
+            lines.append(
+                f"AI HOT 每周周报推送：已开启，共 {len(self._weekly_push_targets)} 个会话，"
+                f"本会话{here}；每周一 {hh:02d}:{mm:02d}（{tz}）推送。"
+            )
+        if self._monthly_push_targets:
+            here = "已订阅" if target in self._monthly_push_targets else "未订阅"
+            lines.append(
+                f"AI HOT 每月月报推送：已开启，共 {len(self._monthly_push_targets)} 个会话，"
+                f"本会话{here}；每月 1 日 {hh:02d}:{mm:02d}（{tz}）推送。"
+            )
+        return "\n".join(lines)
 
     async def _push_on(self, event: AstrMessageEvent, target: str) -> str:
         if not target:
@@ -298,6 +621,30 @@ class AihotPlugin(Star):
             + self._proactive_note(event)
         )
 
+    async def _push_on_kinds(
+        self, event: AstrMessageEvent, target: str, kinds: list[str]
+    ) -> str:
+        if not target:
+            return "开启推送失败：当前会话没有可保存的目标。"
+        for kind in kinds:
+            if not await self._schedule_push_kind(kind):
+                return f"开启{_PUSH_KIND_LABELS[kind]}失败：无法访问定时调度器。"
+        for kind in kinds:
+            targets = self._push_targets_for(kind)
+            if target not in targets:
+                updated = [*targets, target]
+                self._set_push_targets_for(kind, updated)
+                await self.put_kv_data(self._push_kv_for(kind), updated)
+        if "daily" in kinds and not self.config.get("push_enable", False):
+            self.config["push_enable"] = True
+            await self._save_config()
+        hh, mm, tz = self._push_schedule()
+        names = "、".join(_PUSH_KIND_LABELS[k] for k in kinds)
+        return (
+            f"已为本会话开启 AI HOT {names}，将在 {hh:02d}:{mm:02d}（{tz}）按周期推送。"
+            + self._proactive_note(event)
+        )
+
     async def _push_off(self, target: str) -> str:
         if target not in self._push_targets:
             return "本会话未开启 AI HOT 每日推送。"
@@ -308,6 +655,31 @@ class AihotPlugin(Star):
         await self.put_kv_data(PUSH_TARGETS_KV, remaining)
         return f"已关闭本会话的 AI HOT 每日推送，仍有 {len(remaining)} 个会话在推送。"
 
+    async def _push_off_kinds(self, target: str, kinds: list[str] | None) -> str:
+        target_kinds = kinds or list(_PUSH_KIND_ORDER)
+        removed: list[str] = []
+        for kind in target_kinds:
+            targets = self._push_targets_for(kind)
+            if target not in targets:
+                continue
+            remaining = [t for t in targets if t != target]
+            if not remaining:
+                if not await self._unschedule_push_kind(kind):
+                    return f"关闭{_PUSH_KIND_LABELS[kind]}失败：定时任务仍保留，未修改配置。"
+                self._set_push_targets_for(kind, [])
+                await self.delete_kv_data(self._push_kv_for(kind))
+            else:
+                self._set_push_targets_for(kind, remaining)
+                await self.put_kv_data(self._push_kv_for(kind), remaining)
+            removed.append(kind)
+        if not removed:
+            return "本会话未订阅对应的 AI HOT 推送。"
+        if not self._push_targets and self.config.get("push_enable", False):
+            self.config["push_enable"] = False
+            await self._save_config()
+        names = "、".join(_PUSH_KIND_LABELS[k] for k in removed)
+        return f"已关闭本会话的 AI HOT {names}。"
+
     async def _push_clear(self) -> str:
         if not await self._unschedule_push():
             return "关闭推送失败：定时任务仍保留，未修改配置。"
@@ -317,11 +689,26 @@ class AihotPlugin(Star):
         await self._save_config()
         return "已关闭 AI HOT 每日推送。"
 
-    async def _load_push_targets(self) -> list[str]:
+    async def _push_clear_kinds(self, kinds: list[str] | None) -> str:
+        target_kinds = kinds or list(_PUSH_KIND_ORDER)
+        for kind in target_kinds:
+            if not await self._unschedule_push_kind(kind):
+                return (
+                    f"关闭{_PUSH_KIND_LABELS[kind]}失败：定时任务仍保留，未修改配置。"
+                )
+            self._set_push_targets_for(kind, [])
+            await self.delete_kv_data(self._push_kv_for(kind))
+        if not self._push_targets and self.config.get("push_enable", False):
+            self.config["push_enable"] = False
+            await self._save_config()
+        names = "、".join(_PUSH_KIND_LABELS[k] for k in target_kinds)
+        return f"已关闭所有会话的 AI HOT {names}。"
+
+    async def _load_push_targets(self, kv_key: str = PUSH_TARGETS_KV) -> list[str]:
         """Load push targets, migrating the single-target key of 1.0.x."""
 
-        stored = await self.get_kv_data(PUSH_TARGETS_KV, None)
-        if stored is None:
+        stored = await self.get_kv_data(kv_key, None)
+        if stored is None and kv_key == PUSH_TARGETS_KV:
             legacy = await self.get_kv_data(LEGACY_PUSH_TARGET_KV, None)
             if isinstance(legacy, str) and legacy.strip():
                 stored = [legacy.strip()]
@@ -336,22 +723,72 @@ class AihotPlugin(Star):
         return targets
 
     @_aihot_group.command("reset")
-    async def _aihot_reset(self, event: AstrMessageEvent):
+    async def _aihot_reset(self, event: AstrMessageEvent, provider: str = "codex"):
+        show_links = self._show_links_for_event(event)
+        raw = str(provider or "codex").strip().lower()
+        if raw == "all":
+
+            async def fetch_all():
+                results = await asyncio.gather(
+                    *(self._client.get_resets(name) for name in RESET_PROVIDER_ORDER),
+                    return_exceptions=True,
+                )
+                snapshots: dict[str, dict] = {}
+                failed: list[str] = []
+                first_error: BaseException | None = None
+                for name, result in zip(RESET_PROVIDER_ORDER, results, strict=True):
+                    if isinstance(result, BaseException):
+                        failed.append(name)
+                        if first_error is None:
+                            first_error = result
+                    else:
+                        snapshots[name] = result
+                if not snapshots and first_error is not None:
+                    raise first_error
+                return snapshots, failed
+
+            return await self._run(
+                event,
+                fetch_all,
+                lambda payload: format_all_latest_resets(
+                    payload[0], failed=payload[1], show_links=show_links
+                ),
+                card_builder=lambda payload: build_all_resets_card(
+                    payload[0], failed=payload[1]
+                ),
+            )
+
+        state: dict[str, str] = {"provider": "codex"}
+
+        async def fetch_one():
+            key = normalize_reset_provider(raw)
+            state["provider"] = key
+            return await self._client.get_resets(key)
+
         return await self._run(
             event,
-            self._client.get_codex_resets,
-            self._renderer(format_latest_codex_reset),
+            fetch_one,
+            lambda data: format_latest_reset(
+                data, provider=state["provider"], show_links=show_links
+            ),
+            card_builder=lambda data: build_reset_card(
+                data, provider=state["provider"], latest_only=True
+            ),
         )
 
     @_aihot_group.command("resetwatch")
     @filter.permission_type(PermissionType.ADMIN)
-    async def _aihot_resetwatch(self, event: AstrMessageEvent, action: str = "status"):
+    async def _aihot_resetwatch(self, event: AstrMessageEvent, args: GreedyStr):
         target = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        tokens = str(args or "").split()
+        action = tokens[0].lower() if tokens else "status"
+        provider_tokens = tokens[1:]
         if action == "status":
             return event.plain_result(self._resetwatch_status_text(target))
         if action not in ("on", "off", "clear"):
             return event.plain_result(
-                "用法：/aihot resetwatch on/off/status/clear（clear 清空所有会话）"
+                "用法：/aihot resetwatch on [源...|all] / off [源...|all] / status / clear"
+                "（源可选：codex、claude、antigravity、grok）"
             )
         try:
             if action == "clear":
@@ -360,24 +797,48 @@ class AihotPlugin(Star):
             if not target:
                 return event.plain_result("操作失败：当前会话没有可保存的目标。")
             if action == "off":
-                if not await self._reset_monitor.disable(target):
-                    return event.plain_result("本会话未开启 AI HOT 重置监控。")
-                return event.plain_result("已关闭本会话的 AI HOT 重置监控。")
+                providers = _parse_reset_providers(
+                    provider_tokens, default_all_on_empty=True
+                )
+                removed = await self._reset_monitor.disable(target, providers)
+                if not removed:
+                    return event.plain_result("本会话未订阅对应的 AI HOT 重置监控。")
+                remaining = self._reset_monitor.subscribed_providers(target)
+                suffix = (
+                    f"，当前仍监控：{_provider_names(remaining)}。"
+                    if remaining
+                    else "。"
+                )
+                return event.plain_result(
+                    f"已关闭本会话的 {_provider_names(removed)} 重置监控{suffix}"
+                )
+            providers = _parse_reset_providers(
+                provider_tokens, default_all_on_empty=False
+            )
+            assert providers is not None
             added = await asyncio.wait_for(
-                self._reset_monitor.enable(target), INTERACTIVE_TIMEOUT_SECONDS
+                self._reset_monitor.enable(target, providers),
+                INTERACTIVE_TIMEOUT_SECONDS,
             )
         except TimeoutError:
             return event.plain_result(self._busy_text())
+        except ValueError as exc:
+            return event.plain_result(f"参数有误：{exc}")
         except AihotError as exc:
             return event.plain_result(self._error_text(exc))
         except Exception:
             self.logger.exception("AI HOT reset watch configuration failed.")
             return event.plain_result("重置监控设置失败，请查看插件日志后重试。")
+        current = self._reset_monitor.subscribed_providers(target)
         if not added:
-            return event.plain_result("本会话已开启 AI HOT 重置监控。")
+            return event.plain_result(
+                f"本会话已开启 {_provider_names(current)} 重置监控。"
+            )
         return event.plain_result(
-            f"已为本会话开启 AI HOT 重置监控，每 {POLL_MINUTES} 分钟检查；"
-            "首次开启不推送历史记录。" + self._proactive_note(event)
+            f"已为本会话开启 {_provider_names(added)} 重置监控，"
+            f"当前监控：{_provider_names(current)}；"
+            f"每 {POLL_MINUTES} 分钟检查，首次开启不推送历史记录。"
+            + self._proactive_note(event)
         )
 
     def _resetwatch_status_text(self, target: str) -> str:
@@ -385,11 +846,18 @@ class AihotPlugin(Star):
         targets = monitor.targets
         if not targets:
             return "AI HOT 重置监控：未开启。"
-        here = "已订阅" if target in targets else "未订阅"
+        target_providers = monitor.subscribed_providers(target)
+        here = (
+            f"已订阅（{_provider_names(target_providers)}）"
+            if target_providers
+            else "未订阅"
+        )
+        active = monitor.active_providers()
+        active_desc = f"；全局活跃源：{_provider_names(active)}" if active else ""
         lines = [
             (
-                f"AI HOT 重置监控：已开启，共 {len(targets)} 个会话，本会话{here}；"
-                f"每 {POLL_MINUTES} 分钟检查。"
+                f"AI HOT 重置监控：已开启，共 {len(targets)} 个会话，本会话{here}"
+                f"{active_desc}；每 {POLL_MINUTES} 分钟检查。"
             ),
             "上次成功检查：" + _beijing_clock(monitor.last_success_at),
         ]
@@ -400,6 +868,106 @@ class AihotPlugin(Star):
             lines.append(
                 f"最近一次检查失败（{_beijing_clock(monitor.last_error_at)}）："
                 f"{monitor.last_error}"
+            )
+        return "\n".join(lines)
+
+    @_aihot_group.command("watch")
+    @filter.permission_type(PermissionType.ADMIN)
+    async def _aihot_watch(self, event: AstrMessageEvent, args: GreedyStr):
+        target = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        tokens = str(args or "").split()
+        action = tokens[0].lower() if tokens else "status"
+        rule_tokens = tokens[1:]
+        if action == "status":
+            return event.plain_result(self._watch_status_text(target))
+        if action not in ("add", "remove", "del", "off", "clear"):
+            return event.plain_result(
+                "用法：/aihot watch add <关键词|分类...> / remove <关键词|分类...> / off / status / clear"
+            )
+        try:
+            if action == "clear":
+                await self._watch_monitor.disable()
+                return event.plain_result("已关闭 AI HOT 动态雷达（所有会话）。")
+            if not target:
+                return event.plain_result("操作失败：当前会话没有可保存的目标。")
+            if action == "off":
+                if not await self._watch_monitor.disable(target):
+                    return event.plain_result("本会话未订阅 AI HOT 动态雷达。")
+                return event.plain_result("已关闭本会话的 AI HOT 动态雷达。")
+            keywords, categories = _parse_watch_rules(rule_tokens)
+            if action == "add":
+                added_kw, added_cat = await asyncio.wait_for(
+                    self._watch_monitor.add_rules(
+                        target, keywords=keywords, categories=categories
+                    ),
+                    INTERACTIVE_TIMEOUT_SECONDS,
+                )
+                kw_now, cat_now = self._watch_monitor.rules(target)
+                if not added_kw and not added_cat:
+                    return event.plain_result(
+                        f"本会话已包含对应规则；当前订阅：{self._format_watch_rules(kw_now, cat_now)}。"
+                    )
+                return event.plain_result(
+                    f"已为本会话添加动态雷达规则：{self._format_watch_rules(added_kw, added_cat)}；"
+                    f"每 {WATCH_POLL_MINUTES} 分钟增量检查，仅推送之后新增或更新的精选动态。"
+                    + self._proactive_note(event)
+                )
+            removed_kw, removed_cat = await self._watch_monitor.remove_rules(
+                target, keywords=keywords, categories=categories
+            )
+            if not removed_kw and not removed_cat:
+                return event.plain_result("本会话未找到要移除的订阅规则。")
+            kw_now, cat_now = self._watch_monitor.rules(target)
+            suffix = (
+                f"，当前仍订阅：{self._format_watch_rules(kw_now, cat_now)}。"
+                if kw_now or cat_now
+                else "，本会话已无剩余规则并自动退订。"
+            )
+            return event.plain_result(
+                f"已移除动态雷达规则：{self._format_watch_rules(removed_kw, removed_cat)}{suffix}"
+            )
+        except TimeoutError:
+            return event.plain_result(self._busy_text())
+        except ValueError as exc:
+            return event.plain_result(f"参数有误：{exc}")
+        except AihotError as exc:
+            return event.plain_result(self._error_text(exc))
+        except Exception:
+            self.logger.exception("AI HOT watch configuration failed.")
+            return event.plain_result("动态雷达设置失败，请查看插件日志后重试。")
+
+    @staticmethod
+    def _format_watch_rules(keywords: list[str], categories: list[str]) -> str:
+        parts: list[str] = []
+        if categories:
+            parts.append(
+                "分类[" + "、".join(CATEGORY_LABELS.get(c, c) for c in categories) + "]"
+            )
+        if keywords:
+            parts.append("关键词[" + "、".join(keywords) + "]")
+        return "，".join(parts) if parts else "无"
+
+    def _watch_status_text(self, target: str) -> str:
+        monitor = self._watch_monitor
+        targets = monitor.targets
+        if not targets:
+            return "AI HOT 动态雷达：未开启。"
+        kw, cat = monitor.rules(target)
+        here = (
+            f"已订阅（{self._format_watch_rules(kw, cat)}）"
+            if (kw or cat)
+            else "未订阅"
+        )
+        lines = [
+            f"AI HOT 动态雷达：已开启，共 {len(targets)} 个会话，本会话{here}；每 {WATCH_POLL_MINUTES} 分钟检查。",
+            "上次成功检查：" + _beijing_clock(monitor.last_success_at),
+        ]
+        if monitor.last_error and (
+            monitor.last_success_at is None
+            or monitor.last_error_at > monitor.last_success_at
+        ):
+            lines.append(
+                f"最近一次检查失败（{_beijing_clock(monitor.last_error_at)}）：{monitor.last_error}"
             )
         return "\n".join(lines)
 
@@ -444,26 +1012,43 @@ class AihotPlugin(Star):
         self.config = config if config is not None else AstrBotConfig()
         self._client = AihotClient(logger=self.logger)
         self._reset_monitor = self._make_reset_monitor()
+        self._watch_monitor = self._make_watch_monitor()
         self._push_targets: list[str] = []
         self._push_job_id: str | None = None
+        self._weekly_push_targets: list[str] = []
+        self._weekly_push_job_id: str | None = None
+        self._monthly_push_targets: list[str] = []
+        self._monthly_push_job_id: str | None = None
         self._push_lock = asyncio.Lock()
         self._sleep = asyncio.sleep
         self._clock = time.monotonic
         self._last_query_at: dict[str, float] = {}
 
     async def initialize(self) -> None:
-        """Restore reset watch and a valid scheduled push."""
+        """Restore reset watch, selected radar and valid scheduled pushes."""
 
         if self._client.closed:
             # Re-activation after terminate() needs a fresh HTTP client.
             self._client = AihotClient(logger=self.logger)
             self._reset_monitor = self._make_reset_monitor()
+            self._watch_monitor = self._make_watch_monitor()
         await self._reset_monitor.restore()
+        await self._watch_monitor.restore()
         async with self._push_lock:
             await self._restore_push()
 
     async def _restore_push(self) -> None:
-        self._push_targets = await self._load_push_targets()
+        self._push_targets = await self._load_push_targets(PUSH_TARGETS_KV)
+        self._weekly_push_targets = await self._load_push_targets(
+            WEEKLY_PUSH_TARGETS_KV
+        )
+        self._monthly_push_targets = await self._load_push_targets(
+            MONTHLY_PUSH_TARGETS_KV
+        )
+        if self._weekly_push_targets and not await self._schedule_push_kind("weekly"):
+            self.logger.warning("AI HOT weekly push could not be restored.")
+        if self._monthly_push_targets and not await self._schedule_push_kind("monthly"):
+            self.logger.warning("AI HOT monthly push could not be restored.")
         if not self.config.get("push_enable", False):
             return
         if not self._push_targets:
@@ -480,11 +1065,14 @@ class AihotPlugin(Star):
 
     async def terminate(self) -> None:
         await self._reset_monitor.close()
+        await self._watch_monitor.close()
         async with self._push_lock:
-            if not await self._unschedule_push():
-                self.logger.error(
-                    "AI HOT push cleanup failed during plugin termination."
-                )
+            for kind in _PUSH_KIND_ORDER:
+                if not await self._unschedule_push_kind(kind):
+                    self.logger.error(
+                        "AI HOT %s push cleanup failed during plugin termination.",
+                        kind,
+                    )
         await self._client.close()
 
     def _make_reset_monitor(self) -> ResetMonitor:
@@ -496,23 +1084,103 @@ class AihotPlugin(Star):
             send=self._send_reset_notification,
             logger=self.logger,
             show_links=self._show_links,
+            show_links_for_target=self._show_links_for_target,
+            max_chars_for_target=self._message_limit_for_target,
+            send_card=self._send_reset_card,
+        )
+
+    def _make_watch_monitor(self) -> SelectedWatchMonitor:
+        return SelectedWatchMonitor(
+            self._client,
+            load_state=lambda key, default: self.get_kv_data(key, default),
+            save_state=lambda key, value: self.put_kv_data(key, value),
+            delete_state=lambda key: self.delete_kv_data(key),
+            send=self._send_reset_notification,
+            logger=self.logger,
+            show_links_for_target=self._show_links_for_target,
+            max_chars_for_target=self._message_limit_for_target,
+            send_card=self._send_watch_card,
         )
 
     async def _send_reset_notification(self, target: str, text: str) -> bool:
         return await self.context.send_message(target, MessageChain().message(text))
 
+    async def _send_reset_card(self, target: str, provider: str, data: dict) -> bool:
+        if not self._card_render_enabled():
+            return False
+        image_ref = await self._render_card_image(
+            build_reset_card(data, provider=provider, notification=True)
+        )
+        if not image_ref:
+            return False
+        delivered = await self.context.send_message(
+            target, self._image_chain(image_ref)
+        )
+        if delivered is False:
+            raise AihotError("No platform accepted the reset notification")
+        return True
+
+    async def _send_watch_card(
+        self, target: str, matches: list[tuple[dict, list[str]]]
+    ) -> bool:
+        if not self._card_render_enabled():
+            return False
+        image_ref = await self._render_card_image(build_watch_alert_card(matches))
+        if not image_ref:
+            return False
+        delivered = await self.context.send_message(
+            target, self._image_chain(image_ref)
+        )
+        if delivered is False:
+            raise AihotError("No platform accepted the selected watch alert")
+        return True
+
     # ----------------------------------------------------------------- push
 
+    def _push_job_id_for(self, kind: str) -> str | None:
+        if kind == "daily":
+            return self._push_job_id
+        if kind == "weekly":
+            return self._weekly_push_job_id
+        return self._monthly_push_job_id
+
+    def _set_push_job_id_for(self, kind: str, job_id: str | None) -> None:
+        if kind == "daily":
+            self._push_job_id = job_id
+        elif kind == "weekly":
+            self._weekly_push_job_id = job_id
+        else:
+            self._monthly_push_job_id = job_id
+
     async def _schedule_push(self) -> bool:
-        """Schedule the daily job through CronJobManager's public API.
+        """Schedule the daily job through CronJobManager's public API."""
 
-        One job delivers to every stored target, so adding or removing a
-        target never needs rescheduling. Callers hold ``_push_lock``.
-        """
+        return await self._schedule_push_kind("daily")
 
-        if self._push_job_id is not None:
+    async def _unschedule_push(self) -> bool:
+        return await self._unschedule_push_kind("daily")
+
+    async def _schedule_push_kind(self, kind: str) -> bool:
+        """Schedule daily, weekly or monthly push via CronJobManager."""
+
+        if self._push_job_id_for(kind) is not None:
             return True
         hh, mm, tz = self._push_schedule()
+        if kind == "daily":
+            job_name = PUSH_JOB_ID
+            expr = f"{mm} {hh} * * *"
+            handler = self._run_push
+            desc = "AI HOT experimental daily push"
+        elif kind == "weekly":
+            job_name = WEEKLY_PUSH_JOB_ID
+            expr = f"{mm} {hh} * * mon"
+            handler = self._run_weekly_push
+            desc = "AI HOT weekly report push"
+        else:
+            job_name = MONTHLY_PUSH_JOB_ID
+            expr = f"{mm} {hh} 1 * *"
+            handler = self._run_monthly_push
+            desc = "AI HOT monthly report push"
         cron = getattr(self.context, "cron_manager", None)
         add_basic_job = getattr(cron, "add_basic_job", None)
         if not callable(add_basic_job):
@@ -520,63 +1188,190 @@ class AihotPlugin(Star):
             return False
         try:
             job_result = add_basic_job(
-                name=PUSH_JOB_ID,
-                cron_expression=f"{mm} {hh} * * *",
-                handler=self._run_push,
-                description="AI HOT experimental daily push",
+                name=job_name,
+                cron_expression=expr,
+                handler=handler,
+                description=desc,
                 timezone=tz,
                 persistent=False,
             )
             job = await job_result if inspect.isawaitable(job_result) else job_result
         except Exception as exc:  # noqa: BLE001
-            self.logger.error("AI HOT push scheduling failed: %s", exc)
+            self.logger.error("AI HOT %s push scheduling failed: %s", kind, exc)
             return False
         new_job_id = getattr(job, "job_id", None)
         if not new_job_id:
-            self.logger.error("AI HOT push scheduler returned no job id.")
+            self.logger.error("AI HOT %s push scheduler returned no job id.", kind)
             return False
 
-        self._push_job_id = new_job_id
-        self.logger.info("AI HOT scheduled daily push at %02d:%02d (%s).", hh, mm, tz)
+        self._set_push_job_id_for(kind, new_job_id)
+        self.logger.info(
+            "AI HOT scheduled %s push at %02d:%02d (%s).", kind, hh, mm, tz
+        )
         return True
 
-    async def _unschedule_push(self) -> bool:
+    async def _unschedule_push_kind(self, kind: str) -> bool:
         cron = getattr(self.context, "cron_manager", None)
-        if not self._push_job_id:
+        job_id = self._push_job_id_for(kind)
+        if not job_id:
             return True
         delete_job = getattr(cron, "delete_job", None)
         if not callable(delete_job):
             self.logger.error("AI HOT push cleanup API is unavailable.")
             return False
         try:
-            result = delete_job(self._push_job_id)
+            result = delete_job(job_id)
             if inspect.isawaitable(result):
                 await result
         except Exception as exc:  # noqa: BLE001
-            self.logger.error("AI HOT push cleanup failed: %s", exc)
+            self.logger.error("AI HOT %s push cleanup failed: %s", kind, exc)
             return False
-        self._push_job_id = None
+        self._set_push_job_id_for(kind, None)
         return True
 
     async def _run_push(self) -> None:
         if not self._push_targets:
             self.logger.warning("AI HOT push: no target session, skipped.")
             return
-        chain = await self._build_push_message()
-        if chain is None:
+        daily, is_today, hot = await self._fetch_push_data()
+        if daily is None and hot is None:
             self.logger.warning("AI HOT push: nothing to send, skipped.")
             return
+        if self._card_render_enabled():
+            card_images: list[str] = []
+            if daily is not None:
+                notice = "" if is_today else "今日日报暂未发布，以下为最近一期。"
+                img = await self._render_card_image(
+                    build_daily_card(daily, notice=notice)
+                )
+                if img:
+                    card_images.append(img)
+            if hot is not None:
+                img = await self._render_card_image(build_hot_topics_card(hot))
+                if img:
+                    card_images.append(img)
+            if card_images:
+                for target in list(self._push_targets):
+                    for img in card_images:
+                        await self._deliver_push_chain(
+                            target, self._image_chain(img), "daily"
+                        )
+                return
+        rendered: dict[bool, str] = {}
         # Snapshot targets: a command may edit the list while delivering.
         for target in list(self._push_targets):
-            try:
-                delivered = await self.context.send_message(target, chain)
-            except Exception as exc:  # noqa: BLE001 - never break scheduler loop
-                self.logger.error("AI HOT push to %s failed: %s", target, exc)
-                continue
-            if delivered is False:
-                self.logger.warning(
-                    "AI HOT push: no running platform matches target %s.", target
+            show_links = self._show_links_for_target(target)
+            if show_links not in rendered:
+                rendered[show_links] = self._format_push_text(
+                    daily, is_today, hot, show_links=show_links
                 )
+            chunks = split_message(
+                rendered[show_links], self._message_limit_for_target(target)
+            )
+            for chunk in chunks:
+                if not await self._deliver_push_chain(
+                    target, MessageChain().message(chunk), "daily"
+                ):
+                    break
+
+    async def _run_weekly_push(self) -> None:
+        await self._run_period_push(
+            targets=self._weekly_push_targets,
+            fetcher=self._client.get_latest_weekly,
+            kind="周报",
+            period_key="week",
+        )
+
+    async def _run_monthly_push(self) -> None:
+        await self._run_period_push(
+            targets=self._monthly_push_targets,
+            fetcher=self._client.get_latest_monthly,
+            kind="月报",
+            period_key="month",
+        )
+
+    async def _run_period_push(
+        self,
+        *,
+        targets: list[str],
+        fetcher,
+        kind: str,
+        period_key: str,
+    ) -> None:
+        if not targets:
+            return
+        try:
+            data = await fetcher()
+        except AihotError as exc:
+            self.logger.warning("AI HOT %s push unavailable: %s", period_key, exc)
+            return
+        if self._card_render_enabled():
+            img = await self._render_card_image(
+                build_period_card(data, kind=kind, period_key=period_key)
+            )
+            if img:
+                for target in list(targets):
+                    await self._deliver_push_chain(
+                        target, self._image_chain(img), period_key
+                    )
+                return
+        rendered: dict[bool, str] = {}
+        for target in list(targets):
+            show_links = self._show_links_for_target(target)
+            if show_links not in rendered:
+                rendered[show_links] = format_period_report(
+                    data, kind=kind, period_key=period_key, show_links=show_links
+                )
+            for chunk in split_message(
+                rendered[show_links], self._message_limit_for_target(target)
+            ):
+                if not await self._deliver_push_chain(
+                    target, MessageChain().message(chunk), period_key
+                ):
+                    break
+
+    async def _deliver_push_chain(
+        self, target: str, chain: MessageChain, kind: str
+    ) -> bool:
+        try:
+            delivered = await self.context.send_message(target, chain)
+        except Exception as exc:  # noqa: BLE001 - never break scheduler loop
+            self.logger.error("AI HOT %s push to %s failed: %s", kind, target, exc)
+            return False
+        if delivered is False:
+            self.logger.warning(
+                "AI HOT push: no running platform matches target %s.", target
+            )
+            return False
+        return True
+
+    async def _fetch_push_data(self) -> tuple[dict | None, bool, dict | None]:
+        daily, is_today = await self._fetch_push_daily()
+        hot: dict | None = None
+        if self.config.get("push_include_hot", True):
+            try:
+                hot = await self._client.get_hot_topics()
+            except AihotError as exc:
+                self.logger.warning("AI HOT push: hot topics unavailable: %s", exc)
+        return daily, is_today, hot
+
+    @staticmethod
+    def _format_push_text(
+        daily: dict | None,
+        is_today: bool,
+        hot: dict | None,
+        *,
+        show_links: bool,
+    ) -> str:
+        parts: list[str] = []
+        if daily is not None:
+            text = format_daily(daily, show_links=show_links)
+            if not is_today:
+                text = "今日日报暂未发布，以下为最近一期。\n\n" + text
+            parts.append(text)
+        if hot is not None:
+            parts.append(format_hot_topics(hot, show_links=show_links))
+        return "\n\n".join(parts)
 
     async def _fetch_push_daily(self) -> tuple[dict | None, bool]:
         """Return today's report, or the newest one once retries run out.
@@ -608,53 +1403,118 @@ class AihotPlugin(Star):
             return None, False
 
     async def _build_push_message(self) -> MessageChain | None:
-        parts: list[str] = []
-        daily, is_today = await self._fetch_push_daily()
-        if daily is not None:
-            text = format_daily(daily, show_links=self._show_links())
-            if not is_today:
-                text = "今日日报暂未发布，以下为最近一期。\n\n" + text
-            parts.append(text)
-        if self.config.get("push_include_hot", True):
-            try:
-                hot = await self._client.get_hot_topics()
-                parts.append(format_hot_topics(hot, show_links=self._show_links()))
-            except AihotError as exc:
-                self.logger.warning("AI HOT push: hot topics unavailable: %s", exc)
-        if not parts:
+        daily, is_today, hot = await self._fetch_push_data()
+        text = self._format_push_text(
+            daily, is_today, hot, show_links=self._show_links()
+        )
+        if not text:
             return None
-        return MessageChain().message("\n\n".join(parts))
+        return MessageChain().message(text)
 
     # ----------------------------------------------------------------- utils
 
-    async def _run(self, event, coro_factory, formatter):
+    def _card_render_enabled(self) -> bool:
+        return bool(self.config.get("card_render", False))
+
+    async def _render_card_image(self, card_data: dict) -> str | None:
+        if not self._card_render_enabled():
+            return None
+        try:
+            image_ref = await asyncio.wait_for(
+                self.html_render(
+                    CARD_TEMPLATE_HTML,
+                    card_data,
+                    return_url=False,
+                    options=CARD_RENDER_OPTIONS,
+                ),
+                INTERACTIVE_TIMEOUT_SECONDS,
+            )
+            return str(image_ref) if image_ref else None
+        except Exception as exc:  # noqa: BLE001 - fallback to text smoothly
+            self.logger.warning(
+                "AI HOT card render failed; falling back to text: %s", exc
+            )
+            return None
+
+    @staticmethod
+    def _image_chain(image_ref: str) -> MessageChain:
+        if image_ref.startswith(("http://", "https://")):
+            return MessageChain().url_image(image_ref)
+        return MessageChain().file_image(image_ref)
+
+    @staticmethod
+    def _image_result(event, image_ref: str):
+        make_image = getattr(event, "image_result", None)
+        if callable(make_image):
+            return make_image(image_ref)
+        return event.plain_result(image_ref)
+
+    async def _run(self, event, coro_factory, formatter, *, card_builder=None):
         """Run an API call with shared user-facing error handling."""
 
         wait = self._cooldown_remaining(event)
         if wait > 0:
             return event.plain_result(f"操作太频繁，请 {math.ceil(wait)} 秒后再试。")
-        result = event.plain_result(await self._fetch_text(coro_factory, formatter))
-        use_t2i = getattr(result, "use_t2i", None)
-        if self.config.get("image_render", False) and callable(use_t2i):
-            # AstrBot renders only replies above its t2i_word_threshold.
-            use_t2i(True)
-        return result
+        data, err_text = await self._fetch_data(coro_factory)
+        if err_text is not None:
+            return event.plain_result(err_text)
+        if card_builder is not None and self._card_render_enabled():
+            try:
+                card_data = card_builder(data)
+            except Exception:
+                self.logger.exception("AI HOT card data building failed.")
+            else:
+                image_ref = await self._render_card_image(card_data)
+                if image_ref:
+                    return self._image_result(event, image_ref)
+        try:
+            text = formatter(data)
+        except Exception:
+            # An unexpected payload shape must not break the command.
+            self.logger.exception("AI HOT reply rendering failed.")
+            return event.plain_result("AI HOT 返回的数据格式异常，暂时无法展示。")
+        if self.config.get("image_render", False):
+            result = event.plain_result(text)
+            use_t2i = getattr(result, "use_t2i", None)
+            if callable(use_t2i):
+                # AstrBot renders only replies above its t2i_word_threshold.
+                use_t2i(True)
+            return result
+        chunks = split_message(
+            text, self._message_limit_for_platform(self._event_platform(event))
+        )
+        send = getattr(event, "send", None)
+        if len(chunks) > 1 and callable(send):
+            for chunk in chunks[:-1]:
+                await send(MessageChain().message(chunk))
+            return event.plain_result(chunks[-1])
+        return event.plain_result(text)
+
+    async def _fetch_data(self, coro_factory) -> tuple[object | None, str | None]:
+        """Fetch raw payload; every failure becomes a short Chinese message."""
+
+        try:
+            return (
+                await asyncio.wait_for(coro_factory(), INTERACTIVE_TIMEOUT_SECONDS),
+                None,
+            )
+        except TimeoutError:
+            return None, self._busy_text()
+        except ValueError as exc:
+            return None, f"参数有误：{exc}"
+        except AihotError as exc:
+            return None, self._error_text(exc)
+        except Exception:
+            # Never surface a traceback to the chat.
+            self.logger.exception("AI HOT request crashed.")
+            return None, "AI HOT 暂时无法访问，请稍后再试。"
 
     async def _fetch_text(self, coro_factory, formatter) -> str:
         """Fetch and render; every failure becomes a short Chinese message."""
 
-        try:
-            data = await asyncio.wait_for(coro_factory(), INTERACTIVE_TIMEOUT_SECONDS)
-        except TimeoutError:
-            return self._busy_text()
-        except ValueError as exc:
-            return f"参数有误：{exc}"
-        except AihotError as exc:
-            return self._error_text(exc)
-        except Exception:
-            # Never surface a traceback to the chat.
-            self.logger.exception("AI HOT request crashed.")
-            return "AI HOT 暂时无法访问，请稍后再试。"
+        data, err_text = await self._fetch_data(coro_factory)
+        if err_text is not None:
+            return err_text
         try:
             return formatter(data)
         except Exception:
@@ -696,10 +1556,64 @@ class AihotPlugin(Star):
     def _show_links(self) -> bool:
         return bool(self.config.get("show_links", True))
 
-    def _renderer(self, func, *args, **kwargs):
+    @staticmethod
+    def _event_platform(event) -> str:
+        get_platform = getattr(event, "get_platform_name", None)
+        return str(get_platform() or "") if callable(get_platform) else ""
+
+    def _platform_for_target(self, target: str) -> str:
+        platform_id = target.split(":", 1)[0] if ":" in target else ""
+        if not platform_id:
+            return ""
+        get_inst = getattr(self.context, "get_platform_inst", None)
+        if callable(get_inst):
+            inst = get_inst(platform_id)
+            meta = (
+                inst.meta()
+                if inst is not None and callable(getattr(inst, "meta", None))
+                else None
+            )
+            name = getattr(meta, "name", "")
+            if name:
+                return str(name)
+        manager = getattr(self.context, "platform_manager", None)
+        for inst in getattr(manager, "platform_insts", ()) or ():
+            meta = inst.meta() if callable(getattr(inst, "meta", None)) else None
+            if getattr(meta, "id", None) == platform_id and getattr(meta, "name", None):
+                return str(meta.name)
+        if (
+            platform_id in LINK_RESTRICTED_PLATFORMS
+            or platform_id in PLATFORM_MESSAGE_LIMITS
+        ):
+            return platform_id
+        return ""
+
+    def _show_links_for_platform(self, platform: str) -> bool:
+        if not self._show_links():
+            return False
+        return not (
+            platform in LINK_RESTRICTED_PLATFORMS
+            and bool(self.config.get("hide_links_on_qq_official", True))
+        )
+
+    def _show_links_for_event(self, event) -> bool:
+        return self._show_links_for_platform(self._event_platform(event))
+
+    def _show_links_for_target(self, target: str) -> bool:
+        return self._show_links_for_platform(self._platform_for_target(target))
+
+    @staticmethod
+    def _message_limit_for_platform(platform: str) -> int:
+        return PLATFORM_MESSAGE_LIMITS.get(platform, MAX_MESSAGE_CHARS)
+
+    def _message_limit_for_target(self, target: str) -> int:
+        return self._message_limit_for_platform(self._platform_for_target(target))
+
+    def _renderer(self, func, *args, show_links: bool | None = None, **kwargs):
         """Bind display options from config to one formatter."""
 
-        return lambda data: func(data, *args, **kwargs, show_links=self._show_links())
+        resolved_links = self._show_links() if show_links is None else show_links
+        return lambda data: func(data, *args, **kwargs, show_links=resolved_links)
 
     @staticmethod
     def _proactive_note(event) -> str:
@@ -773,6 +1687,8 @@ class AihotPlugin(Star):
                 text = "AI HOT 未找到对应内容，请检查 ID 或日期。"
             elif exc.status == 429:
                 text = self._busy_text().replace("响应超时", "请求过于频繁")
+            elif exc.status in HOURLY_LIMIT_STATUSES:
+                text = "AI HOT 已触发每小时访问频次限制，请约 1 小时后再试。"
             elif exc.status >= 500:
                 text = "AI HOT 服务暂时不可用，请稍后再试。"
             else:

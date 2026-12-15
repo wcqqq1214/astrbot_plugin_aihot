@@ -6,10 +6,20 @@ import asyncio
 import hashlib
 import json
 import time
+from collections.abc import Iterable
 from datetime import UTC, datetime
 
-from .client import AihotAPIError, AihotDataError, AihotError
+from .client import (
+    HOURLY_LIMIT_STATUSES,
+    RESET_PROVIDER_ORDER,
+    RESET_PROVIDERS,
+    AihotAPIError,
+    AihotDataError,
+    AihotError,
+    normalize_reset_provider,
+)
 from .formatter import (
+    MAX_MESSAGE_CHARS,
     MAX_RESET_POSTS,
     codex_reset_post_view,
     codex_reset_view,
@@ -17,7 +27,7 @@ from .formatter import (
 )
 
 RESET_STATE_KV = "aihot_reset_watch"
-STATE_VERSION = 3
+STATE_VERSION = 4
 # Upstream collects every 10 minutes and allows one read per client per
 # 10 minutes on the reset endpoints.
 POLL_SECONDS = 600
@@ -168,15 +178,20 @@ def _error_summary(exc: Exception) -> str:
 
     if isinstance(exc, AihotDataError):
         return "AI HOT 返回的数据格式异常，请稍后再试。"
-    if isinstance(exc, AihotAPIError) and exc.status == 429:
+    if isinstance(exc, AihotAPIError) and exc.status in (429, *HOURLY_LIMIT_STATUSES):
         return "AI HOT 请求过于频繁，将在后续检查中重试。"
     if isinstance(exc, AihotError):
         return "AI HOT 查询或通知投递失败，请稍后重试或检查平台连接。"
     return "检查或通知发送失败，请查看插件日志。"
 
 
+def _normalize_providers(providers: Iterable[str]) -> list[str]:
+    selected = {normalize_reset_provider(provider) for provider in providers}
+    return [provider for provider in RESET_PROVIDER_ORDER if provider in selected]
+
+
 def _parse_state(state) -> dict | None:
-    """Migrate v1/v2 into one event map, retaining unconverted legacy hashes."""
+    """Migrate v1/v2/v3 into v4 per-provider baselines, retaining legacy hashes."""
 
     if not isinstance(state, dict):
         return None
@@ -190,7 +205,7 @@ def _parse_state(state) -> dict | None:
         }
     subscriptions = state.get("subscriptions")
     version = state.get("version")
-    if version not in (2, STATE_VERSION) or not isinstance(subscriptions, dict):
+    if version not in (2, 3, STATE_VERSION) or not isinstance(subscriptions, dict):
         return None
     migrated = {}
     for target, subscription in subscriptions.items():
@@ -214,24 +229,40 @@ def _parse_state(state) -> dict | None:
                 key: views.get(key, fingerprint)
                 for key, fingerprint in fingerprints.items()
             }
-        else:
+            if not _valid_events(events):
+                return None
+            migrated[target] = {"providers": {"codex": {"events": dict(events)}}}
+        elif version == 3:
             events = subscription.get("events")
-        if not _valid_events(events):
-            return None
-        migrated[target] = {"events": dict(events)}
+            if not _valid_events(events):
+                return None
+            migrated[target] = {"providers": {"codex": {"events": dict(events)}}}
+        else:
+            providers = subscription.get("providers")
+            if not isinstance(providers, dict) or not providers:
+                return None
+            parsed_providers: dict[str, dict] = {}
+            for provider, pdata in providers.items():
+                if provider not in RESET_PROVIDERS or not isinstance(pdata, dict):
+                    return None
+                events = pdata.get("events")
+                if not _valid_events(events):
+                    return None
+                parsed_providers[provider] = {"events": dict(events)}
+            migrated[target] = {"providers": parsed_providers}
     return {"version": STATE_VERSION, "subscriptions": migrated} if migrated else None
 
 
 class ResetMonitor:
-    """Deliver reset changes to subscribed sessions, acknowledging per session.
+    """Deliver reset changes to subscribed sessions, acknowledging per session & provider.
 
-    Each session keeps its own fingerprint baseline, so a delivery failure in
-    one session never hides or repeats changes for another.  Changes found in
-    one check are merged into bounded pages per session.
+    Each session keeps its own fingerprint baseline per provider, so a delivery
+    failure in one session or provider never hides or repeats changes for another.
+    Only providers with at least one subscriber are polled.
 
     Locking: ``_config_lock`` serialises enable/disable, ``_poll_lock``
     serialises checks, and ``_state_lock`` guards each persisted write.  A
-    check only updates sessions that are still subscribed when it writes, and
+    check only updates subscriptions that are still active when it writes, and
     disabling never waits for a slow network call or delivery.
     """
 
@@ -246,6 +277,9 @@ class ResetMonitor:
         logger,
         clock=time.monotonic,
         show_links=lambda: True,
+        show_links_for_target=None,
+        max_chars_for_target=None,
+        send_card=None,
     ) -> None:
         self.client = client
         self._load_state = load_state
@@ -255,14 +289,17 @@ class ResetMonitor:
         self._logger = logger
         self.state: dict | None = None
         # A renewed subscription must never accept an old poll's delivery or ack.
-        self._generations: dict[str, object] = {}
+        self._generations: dict[tuple[str, str], object] = {}
         self._config_lock = asyncio.Lock()
         self._poll_lock = asyncio.Lock()
         self._state_lock = asyncio.Lock()
         self._task: asyncio.Task | None = None
         self._clock = clock
         self._show_links = show_links
-        self._last_full_sync: float | None = None
+        self._show_links_for_target = show_links_for_target
+        self._max_chars_for_target = max_chars_for_target
+        self._send_card = send_card
+        self._last_full_sync: dict[str, float | None] = {}
         # Runtime health for status replies; not persisted.
         self.last_success_at: datetime | None = None
         self.last_error: str | None = None
@@ -272,9 +309,59 @@ class ResetMonitor:
     def targets(self) -> list[str]:
         return list((self.state or {}).get("subscriptions", {}))
 
-    def event_states(self, target: str) -> dict:
+    def subscribed_providers(self, target: str) -> list[str]:
         subscription = (self.state or {}).get("subscriptions", {}).get(target)
-        return dict(subscription["events"]) if subscription else {}
+        if not isinstance(subscription, dict):
+            return []
+        providers = subscription.get("providers")
+        if isinstance(providers, dict):
+            return [p for p in RESET_PROVIDER_ORDER if p in providers]
+        if "events" in subscription:
+            return ["codex"]
+        return []
+
+    def active_providers(self) -> list[str]:
+        active = {
+            provider
+            for target in self.targets
+            for provider in self.subscribed_providers(target)
+        }
+        return [p for p in RESET_PROVIDER_ORDER if p in active]
+
+    def event_states(self, target: str, provider: str = "codex") -> dict:
+        subscription = (self.state or {}).get("subscriptions", {}).get(target)
+        if not isinstance(subscription, dict):
+            return {}
+        providers = subscription.get("providers")
+        if isinstance(providers, dict):
+            pdata = providers.get(provider)
+            return dict(pdata["events"]) if isinstance(pdata, dict) else {}
+        if provider == "codex" and "events" in subscription:
+            return dict(subscription["events"])
+        return {}
+
+    def _target_show_links(self, target: str) -> bool:
+        if self._show_links_for_target is not None:
+            return bool(self._show_links_for_target(target))
+        return bool(self._show_links())
+
+    def _target_max_chars(self, target: str) -> int:
+        if self._max_chars_for_target is not None:
+            return int(self._max_chars_for_target(target))
+        return MAX_MESSAGE_CHARS
+
+    async def _fetch_resets(self, provider: str, *, recent: bool) -> dict:
+        if provider == "codex":
+            return await (
+                self.client.get_recent_codex_resets()
+                if recent
+                else self.client.get_codex_resets()
+            )
+        return await (
+            self.client.get_recent_resets(provider)
+            if recent
+            else self.client.get_resets(provider)
+        )
 
     async def restore(self) -> None:
         raw = await self._load_state(RESET_STATE_KV, None)
@@ -287,70 +374,146 @@ class ResetMonitor:
         if state != raw:
             await self._save_state(RESET_STATE_KV, state)
         self.state = state
-        self._generations = {target: object() for target in self.targets}
+        self._generations = {
+            (target, provider): object()
+            for target in self.targets
+            for provider in self.subscribed_providers(target)
+        }
+        self._last_full_sync = {}
         self._start()
 
     def _start(self) -> None:
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._loop(), name="aihot-reset-watch")
 
-    async def enable(self, target: str) -> bool:
-        """Subscribe ``target``; returns False when it was already subscribed."""
+    async def enable(
+        self, target: str, providers: Iterable[str] = ("codex",)
+    ) -> list[str]:
+        """Subscribe ``target`` to ``providers``; returns newly added providers."""
 
         if not target.strip():
             raise ValueError("target session is required")
+        requested = _normalize_providers(providers)
+        if not requested:
+            raise ValueError("请至少选择一个重置源")
         async with self._config_lock:
-            if target in self.targets:
+            existing = set(self.subscribed_providers(target))
+            to_add = [provider for provider in requested if provider not in existing]
+            if not to_add:
                 self._start()
-                return False
-            first_subscription = not self.targets
+                return []
+            currently_active = set(self.active_providers())
+            first_for_provider = {
+                provider: provider not in currently_active for provider in to_add
+            }
             # A failed baseline read leaves existing subscriptions intact.
-            data = await self.client.get_codex_resets()
-            baseline = {event["id"]: _source_view(event) for event in data["events"]}
+            baselines: dict[str, dict] = {}
+            for provider in to_add:
+                data = await self._fetch_resets(provider, recent=False)
+                baselines[provider] = {
+                    event["id"]: _source_view(event) for event in data["events"]
+                }
             async with self._state_lock:
-                subscriptions = dict((self.state or {}).get("subscriptions", {}))
-                subscriptions[target] = {"events": baseline}
+                subscriptions = {
+                    t: {
+                        "providers": {
+                            p: {"events": dict(pdata["events"])}
+                            for p, pdata in (
+                                sub.get("providers")
+                                or {"codex": {"events": sub.get("events", {})}}
+                            ).items()
+                        }
+                    }
+                    for t, sub in (self.state or {}).get("subscriptions", {}).items()
+                }
+                target_providers = dict(
+                    subscriptions.get(target, {}).get("providers", {})
+                )
+                for provider in to_add:
+                    target_providers[provider] = {"events": baselines[provider]}
+                subscriptions[target] = {"providers": target_providers}
                 state = {"version": STATE_VERSION, "subscriptions": subscriptions}
                 await self._save_state(RESET_STATE_KV, state)
                 self.state = state
-                self._generations[target] = object()
-            if first_subscription:
-                self._last_full_sync = self._clock()
+                for provider in to_add:
+                    self._generations[(target, provider)] = object()
+            for provider, is_first in first_for_provider.items():
+                if is_first:
+                    self._last_full_sync[provider] = self._clock()
             self._start()
-            return True
+            return to_add
 
-    async def disable(self, target: str | None = None) -> bool:
-        """Unsubscribe ``target`` (or everyone); returns False if not subscribed."""
+    async def disable(
+        self, target: str | None = None, providers: Iterable[str] | None = None
+    ) -> list[str]:
+        """Unsubscribe ``target`` (all or selected providers); returns removed list."""
 
+        requested = _normalize_providers(providers) if providers is not None else None
         async with self._config_lock:
-            if target is not None and target not in self.targets:
-                return False
-            if target is None or self.targets == [target]:
+            if target is None:
+                previous = self.active_providers()
+                if not previous and not self.targets:
+                    return []
+                await self.close()
+                async with self._state_lock:
+                    await self._delete_state(RESET_STATE_KV)
+                    self.state = None
+                    self._generations.clear()
+                    self._last_full_sync.clear()
+                return previous or ["codex"]
+
+            if target not in self.targets:
+                return []
+            subscribed = self.subscribed_providers(target)
+            removed = (
+                subscribed
+                if requested is None
+                else [p for p in subscribed if p in requested]
+            )
+            if not removed:
+                return []
+            remaining_global = any(
+                other != target
+                or any(p not in removed for p in self.subscribed_providers(other))
+                for other in self.targets
+            )
+            if not remaining_global:
                 # Cancelling the loop interrupts any check that is waiting on
                 # the network or a delivery, so disabling returns promptly.
                 await self.close()
             async with self._state_lock:
                 # Read after acquiring the lock so another session's recent ack
                 # is not overwritten by a stale pre-lock snapshot.
-                remaining = {
-                    key: value
-                    for key, value in (self.state or {})
-                    .get("subscriptions", {})
-                    .items()
-                    if target is not None and key != target
-                }
-                if remaining:
-                    state = {"version": STATE_VERSION, "subscriptions": remaining}
+                subscriptions = {}
+                for t, sub in (self.state or {}).get("subscriptions", {}).items():
+                    p_map = dict(
+                        sub.get("providers")
+                        or {"codex": {"events": sub.get("events", {})}}
+                    )
+                    if t == target:
+                        for provider in removed:
+                            p_map.pop(provider, None)
+                    if p_map:
+                        subscriptions[t] = {
+                            "providers": {
+                                p: {"events": dict(pdata["events"])}
+                                for p, pdata in p_map.items()
+                            }
+                        }
+                if subscriptions:
+                    state = {"version": STATE_VERSION, "subscriptions": subscriptions}
                     await self._save_state(RESET_STATE_KV, state)
                     self.state = state
                 else:
                     await self._delete_state(RESET_STATE_KV)
                     self.state = None
-                if target is None:
-                    self._generations.clear()
-                else:
-                    self._generations.pop(target, None)
-            return True
+                for provider in removed:
+                    self._generations.pop((target, provider), None)
+                active = set(self.active_providers())
+                for provider in list(self._last_full_sync):
+                    if provider not in active:
+                        self._last_full_sync.pop(provider, None)
+            return removed
 
     async def close(self) -> None:
         task, self._task = self._task, None
@@ -361,23 +524,27 @@ class ResetMonitor:
     async def _ack(
         self,
         target: str,
+        provider: str,
         generation: object,
         events: dict,
     ) -> bool:
-        """Persist one session's baseline if it is still subscribed."""
+        """Persist one session's provider baseline if still subscribed."""
 
         async with self._state_lock:
             subscriptions = (self.state or {}).get("subscriptions", {})
-            if self._generations.get(target) is not generation:
+            if self._generations.get((target, provider)) is not generation:
                 return False
-            subscription = {"events": dict(events)}
-            if subscriptions[target] == subscription:
+            target_sub = subscriptions.get(target, {})
+            providers_map = dict(target_sub.get("providers", {}))
+            provider_entry = {"events": dict(events)}
+            if providers_map.get(provider) == provider_entry:
                 return True
+            providers_map[provider] = provider_entry
             state = {
                 "version": STATE_VERSION,
                 "subscriptions": {
                     **subscriptions,
-                    target: subscription,
+                    target: {"providers": providers_map},
                 },
             }
             await self._save_state(RESET_STATE_KV, state)
@@ -393,14 +560,12 @@ class ResetMonitor:
             except Exception as exc:  # noqa: BLE001 - keep monitoring after failures
                 self._logger.error("AI HOT reset watch check failed: %s", exc)
 
-    def _full_sync_due(self) -> bool:
-        return (
-            self._last_full_sync is None
-            or self._clock() - self._last_full_sync >= FULL_SYNC_SECONDS
-        )
+    def _full_sync_due(self, provider: str) -> bool:
+        last = self._last_full_sync.get(provider)
+        return last is None or self._clock() - last >= FULL_SYNC_SECONDS
 
     async def poll(self, *, full: bool | None = None) -> None:
-        """Check for changes; ``full`` forces or skips a full snapshot read."""
+        """Check for changes across active providers; ``full`` forces/skips full snapshots."""
 
         async with self._poll_lock:
             try:
@@ -414,37 +579,55 @@ class ResetMonitor:
     async def _poll(self, full: bool | None) -> None:
         if not self.targets:
             return
-        subscriptions = list(self._generations.items())
-        if full is None:
-            full = self._full_sync_due()
-        if full:
-            data = await self.client.get_codex_resets()
-        else:
-            data = await self.client.get_recent_codex_resets()
+        by_provider: dict[str, list[tuple[str, object]]] = {}
+        for (target, provider), generation in list(self._generations.items()):
+            by_provider.setdefault(provider, []).append((target, generation))
         failures: list[BaseException] = []
-        for target, generation in subscriptions:
+        for provider in RESET_PROVIDER_ORDER:
+            subscribers = by_provider.get(provider)
+            if not subscribers:
+                continue
+            use_full = self._full_sync_due(provider) if full is None else full
             try:
-                await self._deliver(target, generation, data, full)
-            except Exception as exc:  # noqa: BLE001 - other sessions still get theirs
-                self._logger.warning(
-                    "AI HOT reset notification to %s failed: %s", target, exc
-                )
+                data = await self._fetch_resets(provider, recent=not use_full)
+            except Exception as exc:  # noqa: BLE001 - other providers still poll
+                self._logger.warning("AI HOT %s reset poll failed: %s", provider, exc)
                 failures.append(exc)
+                continue
+            provider_failed = False
+            for target, generation in subscribers:
+                try:
+                    await self._deliver(target, provider, generation, data, use_full)
+                except Exception as exc:  # noqa: BLE001 - other sessions still get theirs
+                    self._logger.warning(
+                        "AI HOT %s reset notification to %s failed: %s",
+                        provider,
+                        target,
+                        exc,
+                    )
+                    failures.append(exc)
+                    provider_failed = True
+            if provider_failed:
+                if use_full:
+                    # A failed page may contain an old event absent from /recent.
+                    # Retry the full snapshot next round, preserving per-session acks.
+                    self._last_full_sync[provider] = None
+            elif use_full:
+                self._last_full_sync[provider] = self._clock()
         if failures:
-            if full:
-                # A failed page may contain an old event absent from /recent.
-                # Retry the full snapshot next round, preserving per-session acks.
-                self._last_full_sync = None
             raise failures[0]
-        if full:
-            self._last_full_sync = self._clock()
 
     async def _deliver(
-        self, target: str, generation: object, data: dict, full: bool
+        self,
+        target: str,
+        provider: str,
+        generation: object,
+        data: dict,
+        full: bool,
     ) -> None:
-        if self._generations.get(target) is not generation:
+        if self._generations.get((target, provider)) is not generation:
             return
-        previous = self.event_states(target)
+        previous = self.event_states(target, provider)
         if full:
             # Replace the full snapshot so withdrawn entries do not linger.
             current = {event["id"] for event in data["events"]}
@@ -472,18 +655,27 @@ class ResetMonitor:
             changed.append(event)
             pending[event["id"]] = view
         if changed:
+            if self._send_card is not None:
+                if self._generations.get((target, provider)) is not generation:
+                    return
+                if await self._send_card(target, provider, {**data, "events": changed}):
+                    acknowledged.update(pending)
+                    await self._ack(target, provider, generation, acknowledged)
+                    return
             for text, completed in iter_reset_notifications(
                 {**data, "events": changed},
-                show_links=self._show_links(),
+                provider=provider,
+                show_links=self._target_show_links(target),
+                max_chars=self._target_max_chars(target),
             ):
-                if self._generations.get(target) is not generation:
+                if self._generations.get((target, provider)) is not generation:
                     return
                 delivered = await self._send(target, text)
                 if delivered is False:
                     # Keep silent adoptions; incomplete events retry next check.
-                    await self._ack(target, generation, acknowledged)
+                    await self._ack(target, provider, generation, acknowledged)
                     raise AihotError("No platform accepted the reset notification")
                 acknowledged.update({key: pending[key] for key in completed})
-                if not await self._ack(target, generation, acknowledged):
+                if not await self._ack(target, provider, generation, acknowledged):
                     return
-        await self._ack(target, generation, acknowledged)
+        await self._ack(target, provider, generation, acknowledged)

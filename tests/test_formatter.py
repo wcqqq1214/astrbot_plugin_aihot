@@ -5,16 +5,20 @@ import unittest
 from formatter import (
     ATTR_TEXT,
     MAX_MESSAGE_CHARS,
+    format_all_latest_resets,
     format_codex_resets,
     format_dailies_index,
     format_daily,
     format_hot_topics,
     format_items,
     format_latest_codex_reset,
+    format_latest_reset,
     format_period_index,
     format_period_report,
     format_story,
+    format_watch_alert,
     iter_reset_notifications,
+    split_message,
 )
 
 
@@ -438,6 +442,90 @@ class FormatterBehaviorTests(unittest.TestCase):
             period_key="month",
         )
         self.assertIn("· 2026-09 September", index)
+
+    def test_split_message_preserves_lines_and_respects_max_chars(self) -> None:
+        text = "\n".join(f"line-{i}-" + "x" * 40 for i in range(10))
+        chunks = split_message(text, 120)
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(all(len(chunk) <= 120 for chunk in chunks))
+        self.assertEqual("\n".join(chunks), text)
+        oversized = "a" * 250
+        sliced = split_message(oversized, 100)
+        self.assertEqual(sliced, ["a" * 100, "a" * 100, "a" * 50])
+
+    def test_multi_provider_reset_formatters_and_pagination_limits(self) -> None:
+        claude_text = format_latest_reset(
+            {
+                "events": [
+                    {
+                        "id": "c1",
+                        "title": "Claude reset",
+                        "status": "announced",
+                        "posts": [{"text": "p" * 600} for _ in range(3)],
+                    }
+                ]
+            },
+            provider="claude",
+        )
+        self.assertIn("ClaudeDevs / Lydia / Claude 最新重置", claude_text)
+        self.assertIn("https://aihot.news/claude-reset", claude_text)
+
+        overview = format_all_latest_resets(
+            {
+                "codex": {"events": [{"title": "Codex event", "status": "confirmed"}]},
+                "claude": {"events": []},
+            },
+            failed=["grok"],
+            show_links=False,
+        )
+        self.assertIn("【Codex】", overview)
+        self.assertIn("Codex event", overview)
+        self.assertIn("【Claude】\n暂无公开重置记录", overview)
+        self.assertIn("部分重置源暂时查询失败：Grok Bot", overview)
+        self.assertNotIn("https://", overview)
+
+        pages = list(
+            iter_reset_notifications(
+                {
+                    "events": [
+                        {
+                            "id": "e1",
+                            "title": "Claude big",
+                            "posts": [{"text": "x" * 700} for _ in range(3)],
+                        }
+                    ]
+                },
+                provider="claude",
+                max_chars=1200,
+            )
+        )
+        self.assertGreater(len(pages), 1)
+        self.assertTrue(all(len(text) <= 1200 for text, _ in pages))
+        self.assertTrue(
+            all("https://aihot.news/claude-reset" in text for text, _ in pages)
+        )
+        self.assertEqual(pages[-1][1], ["e1"])
+
+    def test_format_watch_alert_shows_reasons_and_respects_show_links(self) -> None:
+        item = {
+            "id": "w1",
+            "title": "DeepSeek 发布新论文",
+            "summary": "要点摘要",
+            "category": "paper",
+            "source": {"name": "arXiv"},
+            "publishedAt": "2026-12-15T00:00:00Z",
+            "links": {
+                "aihot": "https://aihot.news/items/w1",
+                "original": "https://arxiv.org/abs/1",
+            },
+        }
+        text = format_watch_alert([(item, ["论文", "DeepSeek"])])
+        self.assertIn("【AI HOT 动态雷达：命中订阅】", text)
+        self.assertIn("命中：论文、DeepSeek", text)
+        self.assertIn("https://aihot.news/items/w1", text)
+        no_link = format_watch_alert([(item, ["论文"])], show_links=False)
+        self.assertNotIn("https://", no_link)
+        self.assertIn("没有命中", format_watch_alert([]))
 
 
 if __name__ == "__main__":

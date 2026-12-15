@@ -32,6 +32,47 @@ CATEGORY_LABELS = {
     "opinion": "观点",
 }
 _STATUS_LABELS = {"active": "进行中", "settled": "已完结"}
+# (display_name, source_label, calendar_url) kept standalone without client.py imports.
+RESET_PROVIDER_META: dict[str, tuple[str, str, str]] = {
+    "codex": ("Codex", "Tibo / Andrew", "https://aihot.news/codex-reset"),
+    "claude": ("Claude", "ClaudeDevs / Lydia", "https://aihot.news/claude-reset"),
+    "antigravity": ("Antigravity", "Varun", "https://aihot.news/antigravity-reset"),
+    "grok": ("Grok Bot", "@bot", "https://aihot.news/grok-bot-reset"),
+}
+
+
+def _reset_provider_meta(provider: str) -> tuple[str, str, str]:
+    return RESET_PROVIDER_META.get(provider, RESET_PROVIDER_META["codex"])
+
+
+def split_message(text: str, max_chars: int) -> list[str]:
+    """Split ``text`` into chunks <= ``max_chars`` along line boundaries."""
+
+    if max_chars <= 0 or len(text) <= max_chars:
+        return [text]
+    chunks: list[str] = []
+    current = ""
+    for line in text.split("\n"):
+        if len(line) > max_chars:
+            if current:
+                chunks.append(current)
+                current = ""
+            for start in range(0, len(line), max_chars):
+                segment = line[start : start + max_chars]
+                if len(segment) == max_chars:
+                    chunks.append(segment)
+                else:
+                    current = segment
+            continue
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) <= max_chars:
+            current = candidate
+        else:
+            chunks.append(current)
+            current = line
+    if current:
+        chunks.append(current)
+    return chunks or [text[:max_chars]]
 
 
 def _clip(text: Any, limit: int | None = MAX_FIELD_CHARS) -> str:
@@ -182,6 +223,42 @@ def format_items(
     if requested is not None and requested > visible == limit:
         lines.append(f"…（单条回复最多显示 {limit} 条）")
     return _finish(lines, omitted=len(items) - visible, show_links=show_links)
+
+
+def format_watch_alert(
+    matches: list[tuple[dict, list[str]]], *, show_links: bool = True
+) -> str:
+    """Render selected-changes radar matches into a concise alert message."""
+
+    if not matches:
+        return "AI HOT：当前没有命中订阅规则的新动态。"
+    visible = min(MAX_ITEMS_PER_REPLY, len(matches))
+    lines = ["【AI HOT 动态雷达：命中订阅】"]
+    for i, (item, reasons) in enumerate(matches[:visible], 1):
+        lines.append(f"{i}. {_clip(item.get('title')) or '（无标题）'}")
+        summary = _clip(item.get("summary"), 300)
+        if summary:
+            lines.append(f"   {summary}")
+        meta: list[str] = []
+        source = _source_name(item)
+        if source:
+            meta.append(f"来源：{_clip(source, 200)}")
+        category = item.get("category")
+        if category:
+            meta.append(CATEGORY_LABELS.get(category, _clip(category, 100)))
+        published = (
+            item.get("publishedAt")
+            or item.get("published_at")
+            or item.get("discoveredAt")
+        )
+        if published:
+            meta.append(f"时间：{_beijing_time(published)}")
+        if reasons:
+            meta.append(f"命中：{'、'.join(_clip(r, 80) for r in reasons)}")
+        if meta:
+            lines.append("   - " + "｜".join(meta))
+        _append_links(lines, item, primary_label="详情", show_links=show_links)
+    return _finish(lines, omitted=len(matches) - visible, show_links=show_links)
 
 
 def format_hot_topics(data: dict, *, show_links: bool = True) -> str:
@@ -412,17 +489,27 @@ def _reset_event_time(event: dict) -> datetime:
     return datetime.min.replace(tzinfo=UTC)
 
 
-def format_latest_codex_reset(data: dict, *, show_links: bool = True) -> str:
+def format_latest_reset(
+    data: dict, *, provider: str = "codex", show_links: bool = True
+) -> str:
     """Show only the latest event; snapshot update order can include old corrections."""
 
+    display_name, _, _ = _reset_provider_meta(provider)
     events = _dicts(data.get("events"))
     latest = max(events, key=_reset_event_time) if events else None
     return format_codex_resets(
         {**data, "events": [latest] if latest else []},
         1,
-        title="Codex 最新重置",
+        title=f"{display_name} 最新重置",
+        provider=provider,
         show_links=show_links,
     )
+
+
+def format_latest_codex_reset(data: dict, *, show_links: bool = True) -> str:
+    """Backward-compatible wrapper for Codex latest reset rendering."""
+
+    return format_latest_reset(data, provider="codex", show_links=show_links)
 
 
 _RESET_TYPE_LABELS = {
@@ -579,15 +666,18 @@ def format_codex_resets(
     show: int = 5,
     *,
     notification: bool = False,
-    title: str = "Codex 重置记录",
+    title: str | None = None,
+    provider: str = "codex",
     show_links: bool = True,
 ) -> str:
     """Render reset events in snapshot order, preserving timing semantics."""
 
+    display_name, source_label, calendar_url = _reset_provider_meta(provider)
+    resolved_title = title or f"{display_name} 重置记录"
     events = data.get("events") or []
     visible = min(max(1, show), MAX_RESET_EVENTS, len(events))
     lines = [
-        f"AI HOT · Tibo / {title}（北京时间）",
+        f"AI HOT · {source_label} / {resolved_title}（北京时间）",
         f"上游最近核验：{_beijing_time(data.get('checkedAt'))}",
     ]
     if notification:
@@ -597,12 +687,61 @@ def format_codex_resets(
     for event in events[:visible]:
         _append_reset_event(lines, codex_reset_view(event), show_links=show_links)
     if show_links:
-        lines.append("\n日历：https://aihot.news/codex-reset")
+        lines.append(f"\n日历：{calendar_url}")
     return _finish(lines, omitted=len(events) - visible, show_links=show_links)
 
 
+def format_all_latest_resets(
+    snapshots: dict[str, dict],
+    *,
+    failed: list[str] | None = None,
+    show_links: bool = True,
+) -> str:
+    """Render a compact overview of the latest reset event per provider."""
+
+    lines = ["AI HOT · 全平台最新重置状态（北京时间）"]
+    for provider, data in snapshots.items():
+        display_name, _, calendar_url = _reset_provider_meta(provider)
+        events = _dicts(data.get("events"))
+        lines.append(f"\n【{display_name}】")
+        if not events:
+            lines.append("暂无公开重置记录。")
+            if show_links:
+                lines.append(f"日历：{calendar_url}")
+            continue
+        latest = max(events, key=_reset_event_time)
+        view = codex_reset_view(latest)
+        label = view["label"] or _RESET_TYPE_LABELS.get(
+            view["type"], _RESET_TYPE_LABELS["direct_reset"]
+        )
+        status = _RESET_STATUS_LABELS.get(view["status"], "未知")
+        lines.append(f"{label}｜{status}：{view['title'] or '（无标题）'}")
+        lines.append(f"适用范围：{view['scope'] or '未明确'}")
+        if view["estimate"]:
+            lines.append(f"预计生效：{_time_range(view['estimate'])}")
+        elif view["schedule"]:
+            lines.append(f"原始预告：{_time_range(view['schedule'])}")
+        if view["occurredOn"]:
+            lines.append(f"已核实发生日期：{view['occurredOn']}")
+        elif view["confirmedAt"]:
+            lines.append(f"确认帖时间：{_beijing_time(view['confirmedAt'])}")
+        if show_links:
+            lines.append(f"详情：{view['url'] or calendar_url}")
+    if failed:
+        failed_names = "、".join(_reset_provider_meta(p)[0] for p in failed)
+        lines.append(f"\n部分重置源暂时查询失败：{failed_names}")
+    lines.append(
+        "\n发送 /aihot reset <codex|claude|antigravity|grok> 查看完整原帖与详情"
+    )
+    return _finish(lines, show_links=show_links)
+
+
 def iter_reset_notifications(
-    data: dict, *, show_links: bool = True
+    data: dict,
+    *,
+    provider: str = "codex",
+    show_links: bool = True,
+    max_chars: int = MAX_MESSAGE_CHARS,
 ) -> Iterator[tuple[str, list[str]]]:
     """Paginate notifications without discarding event content.
 
@@ -610,28 +749,38 @@ def iter_reset_notifications(
     than one page is acknowledged only after its last page succeeds.
     """
 
+    _, source_label, calendar_url = _reset_provider_meta(provider)
+    display_name = _reset_provider_meta(provider)[0]
     header = (
         "【重置监控：新增或更新】\n"
-        "AI HOT · Tibo / Codex 重置记录（北京时间）\n"
+        f"AI HOT · {source_label} / {display_name} 重置记录（北京时间）\n"
         f"上游最近核验：{_beijing_time(data.get('checkedAt'))}\n"
     )
     footer = "\n\n" + (ATTR_TEXT if show_links else ATTR_TEXT_NO_LINK)
     if show_links:
-        footer = "\n日历：https://aihot.news/codex-reset" + footer
-    budget = MAX_MESSAGE_CHARS - len(header) - len(footer)
+        footer = f"\n日历：{calendar_url}" + footer
+    budget = max(200, max_chars - len(header) - len(footer))
     body = ""
     completed: list[str] = []
     for event in data.get("events", []):
         lines: list[str] = []
         _append_reset_event(lines, codex_reset_view(event), show_links=show_links)
-        for line in "\n".join(lines).split("\n"):
-            # Individual fields are bounded well below the page budget.
-            addition = ("\n" if body else "") + line
-            if len(body) + len(addition) > budget:
-                yield header + body + footer, completed
-                body, completed = "", []
-                addition = line
-            body += addition
+        for raw_line in "\n".join(lines).split("\n"):
+            segments = (
+                [
+                    raw_line[start : start + budget]
+                    for start in range(0, len(raw_line), budget)
+                ]
+                if len(raw_line) > budget
+                else [raw_line]
+            )
+            for line in segments:
+                addition = ("\n" if body else "") + line
+                if len(body) + len(addition) > budget:
+                    yield header + body + footer, completed
+                    body, completed = "", []
+                    addition = line
+                body += addition
         completed.append(event["id"])
     if body or completed:
         yield header + body + footer, completed

@@ -32,11 +32,23 @@
     "default": true,
     "hint": "关闭后不输出详情、原文和原帖链接，来源标注改为不带链接的域名；适用于会拦截未报备链接的平台（如 QQ 官方机器人）"
   },
+  "hide_links_on_qq_official": {
+    "description": "QQ 官方平台自动隐藏链接",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后即使全局启用「回复中显示链接」，在 QQ 官方机器人平台上也会自动隐藏链接，避免多平台共存时影响 Telegram/OneBot 等平台；若已在 QQ 开放平台报备域名可关闭。"
+  },
   "image_render": {
     "description": "长回复渲染为图片",
     "type": "bool",
     "default": false,
     "hint": "开启后指令回复交给 AstrBot 文转图服务渲染，仅超过 AstrBot「文本转图像字数阈值」的回复会变成图片；图片中的链接不可点击。关闭时跟随 AstrBot 全局设置。"
+  },
+  "card_render": {
+    "description": "启用精美 HTML 卡片图渲染",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后将日报、周报、月报、热点榜、额度重置与动态雷达渲染为定制卡片图发送（包含主动推送），可避免长文刷屏并规避 QQ 官方外链限制；渲染不可用时自动回退纯文本。"
   },
   "user_cooldown_seconds": {
     "description": "查询指令的单用户冷却时间（秒）",

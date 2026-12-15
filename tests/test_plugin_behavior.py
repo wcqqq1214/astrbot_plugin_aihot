@@ -216,6 +216,8 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
             cases = [
                 (AihotAPIError(404, "not_found", request_id="r1"), "未找到"),
                 (AihotAPIError(429, "rate_limited"), "请求过于频繁"),
+                (AihotAPIError(566, "hourly_limit"), "每小时访问频次限制"),
+                (AihotAPIError(567, "hourly_limit"), "每小时访问频次限制"),
                 (AihotAPIError(503, "unavailable"), "暂时不可用"),
                 (AihotAPIError(400, "invalid_query"), "invalid_query"),
                 (AihotDataError("bad JSON for https://x"), "数据格式异常"),
@@ -609,8 +611,8 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
 
         return self.stored[RESET_STATE_KV]["subscriptions"]
 
-    def stored_events(self, target="session"):
-        return self.stored_subscriptions()[target]["events"]
+    def stored_events(self, target="session", provider="codex"):
+        return self.stored_subscriptions()[target]["providers"][provider]["events"]
 
     async def test_baseline_scan_timestamp_and_bookkeeping_edits_are_silent(self):
         await self.monitor.enable("session")
@@ -1000,7 +1002,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.payload["historyFrom"] = "2026-10-21T00:00:00+08:00"
         await self.monitor.poll(full=False)
         self.send.assert_not_awaited()
-        self.assertIn("old", self.stored_subscriptions()["session"]["events"])
+        self.assertIn("old", self.stored_events())
 
     async def test_version_two_source_views_survive_migration_and_restart(self):
         from astrbot_plugin_aihot.reset_monitor import RESET_STATE_KV, _source_view
@@ -1017,7 +1019,8 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         }
         await self.monitor.restore()
         self.assertEqual(
-            self.stored_subscriptions()["session"], {"events": {"old": view}}
+            self.stored_subscriptions()["session"],
+            {"providers": {"codex": {"events": {"old": view}}}},
         )
         await self.monitor.close()
         restored = self.make_monitor()
@@ -1159,7 +1162,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         }
         await self.monitor.restore()
         self.assertEqual(self.monitor.targets, ["session"])
-        self.assertEqual(self.stored[RESET_STATE_KV]["version"], 3)
+        self.assertEqual(self.stored[RESET_STATE_KV]["version"], 4)
         self.assertEqual(self.stored_events(), {"old": "x"})
 
     async def test_disable_deletes_subscription_and_stops_requests(self):
@@ -1301,8 +1304,8 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
             status_event = SimpleNamespace(unified_msg_origin="session")
             self.assertIn("未开启", plugin._resetwatch_status_text("session"))
             plugin._reset_monitor.state = {
-                "version": 3,
-                "subscriptions": {"session": {"events": {}}},
+                "version": 4,
+                "subscriptions": {"session": {"providers": {"codex": {"events": {}}}}},
             }
             plugin._reset_monitor.last_error = "offline"
             from datetime import UTC, datetime
@@ -1376,6 +1379,456 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
             )
         finally:
             await plugin._client.close()
+
+    async def test_version_three_state_migrates_to_v4_without_replay(self):
+        from astrbot_plugin_aihot.reset_monitor import RESET_STATE_KV, _source_view
+
+        view = _source_view(self.payload["events"][0])
+        self.stored[RESET_STATE_KV] = {
+            "version": 3,
+            "subscriptions": {"session": {"events": {"old": view}}},
+        }
+        await self.monitor.restore()
+        self.assertEqual(self.stored[RESET_STATE_KV]["version"], 4)
+        self.assertEqual(self.stored_events(), {"old": view})
+        await self.monitor.poll()
+        self.send.assert_not_awaited()
+
+    async def test_multi_provider_monitor_polls_on_demand_and_isolates_failures(self):
+        claude_payload = {"schemaVersion": 1, "events": [self.event("c1", title="C1")]}
+        ag_payload = {"schemaVersion": 1, "events": [self.event("a1", title="A1")]}
+        called = []
+
+        async def get_resets(provider):
+            called.append(("full", provider))
+            if provider == "claude":
+                return self.copy(claude_payload)
+            if provider == "antigravity":
+                return self.copy(ag_payload)
+            return {"schemaVersion": 1, "events": []}
+
+        async def get_recent_resets(provider):
+            called.append(("recent", provider))
+            if provider == "claude":
+                raise RuntimeError("claude temporary failure")
+            if provider == "antigravity":
+                return self.copy(ag_payload)
+            return {"schemaVersion": 1, "events": []}
+
+        self.client.get_resets = get_resets
+        self.client.get_recent_resets = get_recent_resets
+        self.assertEqual(
+            await self.monitor.enable("session", ["claude", "antigravity"]),
+            ["claude", "antigravity"],
+        )
+        self.assertEqual(
+            self.monitor.subscribed_providers("session"), ["claude", "antigravity"]
+        )
+        ag_payload["events"][0]["status"] = "confirmed"
+        with self.assertRaises(RuntimeError):
+            await self.monitor.poll()
+        # Codex and grok were never polled because nobody subscribed to them.
+        self.assertFalse(any(p in ("codex", "grok") for _, p in called))
+        self.send.assert_awaited_once()
+        self.assertIn("Antigravity", self.send.call_args.args[1])
+
+        # Removing only claude keeps antigravity active.
+        self.assertEqual(await self.monitor.disable("session", ["claude"]), ["claude"])
+        self.assertEqual(self.monitor.subscribed_providers("session"), ["antigravity"])
+        await self.monitor.poll()
+        self.assertEqual(self.send.await_count, 1)
+
+    async def test_batch_one_plugin_commands_and_platform_adaptation(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from astrbot_plugin_aihot.main import AihotPlugin
+
+        plugin = AihotPlugin(
+            SimpleNamespace(),
+            {
+                "show_links": True,
+                "hide_links_on_qq_official": True,
+                "items_show_limit": 10,
+            },
+        )
+        plugin._client.get_items = AsyncMock(
+            return_value={
+                "items": [
+                    {
+                        "title": "Paper item",
+                        "category": "paper",
+                        "links": {"aihot": "https://aihot.news/items/1"},
+                    }
+                ]
+            }
+        )
+        plugin._client.get_resets = AsyncMock(
+            side_effect=lambda p="codex": {
+                "schemaVersion": 1,
+                "events": [
+                    {
+                        "id": p,
+                        "title": f"{p}-latest",
+                        "status": "confirmed",
+                        "posts": [],
+                    }
+                ],
+            }
+        )
+        plugin._client.get_codex_resets = AsyncMock(
+            return_value={
+                "schemaVersion": 1,
+                "events": [
+                    {
+                        "id": "codex",
+                        "title": "codex-latest",
+                        "status": "confirmed",
+                        "posts": [],
+                    }
+                ],
+            }
+        )
+
+        qq_event = SimpleNamespace(
+            get_platform_name=lambda: "qq_official",
+            plain_result=lambda text: text,
+        )
+        tg_event = SimpleNamespace(
+            get_platform_name=lambda: "telegram",
+            plain_result=lambda text: text,
+        )
+        try:
+            qq_text = await plugin._aihot_items(qq_event, "论文 24h 5")
+            self.assertNotIn("https://", qq_text)
+            self.assertIn("论文｜24h", qq_text)
+            self.assertEqual(
+                plugin._client.get_items.call_args.kwargs,
+                {"limit": 5, "category": "paper", "window": "24h"},
+            )
+            tg_text = await plugin._aihot_items(tg_event, "模型")
+            self.assertIn("https://aihot.news/items/1", tg_text)
+            self.assertIn("参数有误", await plugin._aihot_items(tg_event, "bogus"))
+
+            # When hide_links_on_qq_official is disabled, qq_official keeps links.
+            plugin.config["hide_links_on_qq_official"] = False
+            self.assertIn("https://", await plugin._aihot_items(qq_event, "5"))
+
+            # Discord message chunking splits replies > 1900 chars while image_render does not.
+            sent_chunks = []
+
+            async def event_send(chain):
+                sent_chunks.append(chain.get_plain_text())
+
+            discord_event = SimpleNamespace(
+                get_platform_name=lambda: "discord",
+                send=event_send,
+                plain_result=lambda text: text,
+            )
+
+            async def big_payload():
+                return {
+                    "items": [
+                        {"title": f"item-{i}", "summary": "s" * 300} for i in range(10)
+                    ]
+                }
+
+            tail = await plugin._run(
+                discord_event,
+                big_payload,
+                lambda d: plugin._renderer(
+                    __import__(
+                        "astrbot_plugin_aihot.formatter", fromlist=["format_items"]
+                    ).format_items,
+                    10,
+                )(d),
+            )
+            self.assertGreater(len(sent_chunks), 0)
+            self.assertTrue(all(len(c) <= 1900 for c in [*sent_chunks, tail]))
+
+            # Multi-provider /aihot reset and /aihot resetwatch.
+            claude_reply = await plugin._aihot_reset(tg_event, "claude")
+            self.assertIn("Claude 最新重置", claude_reply)
+            all_reply = await plugin._aihot_reset(tg_event, "all")
+            self.assertIn("【Codex】", all_reply)
+            self.assertIn("【Claude】", all_reply)
+            self.assertIn("【Antigravity】", all_reply)
+            self.assertIn("【Grok Bot】", all_reply)
+            self.assertIn("参数有误", await plugin._aihot_reset(tg_event, "bad"))
+
+            plugin.kv = {}
+
+            async def put(k, v):
+                plugin.kv[k] = v
+
+            async def get(k, d=None):
+                return plugin.kv.get(k, d)
+
+            async def delete(k):
+                plugin.kv.pop(k, None)
+
+            plugin.put_kv_data, plugin.get_kv_data, plugin.delete_kv_data = (
+                put,
+                get,
+                delete,
+            )
+            watch_event = SimpleNamespace(
+                unified_msg_origin="tg:GroupMessage:1",
+                get_platform_name=lambda: "telegram",
+                plain_result=lambda text: text,
+            )
+            on_reply = await plugin._aihot_resetwatch(
+                watch_event, "on claude antigravity"
+            )
+            self.assertIn("Claude、Antigravity", on_reply)
+            status_reply = await plugin._aihot_resetwatch(watch_event, "status")
+            self.assertIn("Claude、Antigravity", status_reply)
+            off_reply = await plugin._aihot_resetwatch(watch_event, "off claude")
+            self.assertIn("当前仍监控：Antigravity", off_reply)
+            await plugin._reset_monitor.close()
+        finally:
+            await plugin._client.close()
+
+    async def test_selected_watch_radar_cursor_409_and_content_free_persistence(self):
+        import copy
+        import logging
+        from unittest.mock import AsyncMock
+
+        from astrbot_plugin_aihot.client import AihotAPIError
+        from astrbot_plugin_aihot.watch_monitor import (
+            WATCH_STATE_KV,
+            SelectedWatchMonitor,
+        )
+
+        stored = {}
+
+        async def load(k, d):
+            return copy.deepcopy(stored.get(k, d))
+
+        async def save(k, v):
+            stored[k] = copy.deepcopy(v)
+
+        async def delete(k):
+            stored.pop(k, None)
+
+        snapshot_cursors = iter(["cur-0", "cur-reset"])
+        pages = [
+            {
+                "schemaVersion": 1,
+                "cursor": "cur-1",
+                "hasMore": True,
+                "changes": [
+                    {
+                        "op": "upsert",
+                        "item": {
+                            "id": "i1",
+                            "title": "DeepSeek-R2 Released",
+                            "category": "ai-models",
+                            "links": {"aihot": "https://aihot.news/i/1"},
+                        },
+                    }
+                ],
+            },
+            {
+                "schemaVersion": 1,
+                "cursor": "cur-2",
+                "hasMore": False,
+                "changes": [
+                    {"op": "remove", "id": "i0"},
+                    {
+                        "op": "upsert",
+                        "item": {
+                            "id": "i2",
+                            "title": "New Benchmark Study",
+                            "category": "paper",
+                            "links": {"aihot": "https://aihot.news/i/2"},
+                        },
+                    },
+                ],
+            },
+        ]
+        client = AsyncMock()
+        client.get_selected_snapshot = AsyncMock(
+            side_effect=lambda **kw: {
+                "schemaVersion": 1,
+                "cursor": next(snapshot_cursors),
+                "items": [],
+            }
+        )
+        client.get_selected_changes = AsyncMock(side_effect=pages)
+        send = AsyncMock(return_value=True)
+        monitor = SelectedWatchMonitor(
+            client,
+            load_state=load,
+            save_state=save,
+            delete_state=delete,
+            send=send,
+            logger=logging.getLogger("test.watch_monitor"),
+        )
+        try:
+            added_kw, added_cat = await monitor.add_rules(
+                "s1", keywords=["DeepSeek"], categories=["paper"]
+            )
+            self.assertEqual(added_kw, ["DeepSeek"])
+            self.assertEqual(added_cat, ["paper"])
+            self.assertEqual(monitor.cursor, "cur-0")
+            await monitor.poll()
+            send.assert_awaited_once()
+            alert_text = send.call_args.args[1]
+            self.assertIn("DeepSeek-R2 Released", alert_text)
+            self.assertIn("New Benchmark Study", alert_text)
+            self.assertEqual(monitor.cursor, "cur-2")
+            self.assertNotIn("DeepSeek-R2", str(stored))
+
+            # 409 snapshot_required re-bootstraps cursor without replaying old items.
+            client.get_selected_changes.side_effect = AihotAPIError(
+                409, "snapshot_required"
+            )
+            await monitor.poll()
+            self.assertEqual(monitor.cursor, "cur-reset")
+            self.assertEqual(send.await_count, 1)
+
+            # Remove rules and restore from KV.
+            restored = SelectedWatchMonitor(
+                client,
+                load_state=load,
+                save_state=save,
+                delete_state=delete,
+                send=send,
+                logger=logging.getLogger("test.watch_monitor"),
+            )
+            await restored.restore()
+            self.assertEqual(restored.rules("s1"), (["DeepSeek"], ["paper"]))
+            await restored.remove_rules("s1", keywords=["deepseek"])
+            self.assertEqual(restored.rules("s1"), ([], ["paper"]))
+            await restored.disable("s1")
+            self.assertNotIn(WATCH_STATE_KV, stored)
+            await restored.close()
+        finally:
+            await monitor.close()
+
+    async def test_weekly_monthly_push_watch_command_and_card_render_with_fallback(
+        self,
+    ):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from astrbot.api.event.filter import PermissionType, PermissionTypeFilter
+        from astrbot.core.star.star_handler import star_handlers_registry
+
+        from astrbot_plugin_aihot.main import (
+            MONTHLY_PUSH_TARGETS_KV,
+            WEEKLY_PUSH_TARGETS_KV,
+            AihotPlugin,
+        )
+
+        cron = _FakeCron()
+        plugin = AihotPlugin(SimpleNamespace(cron_manager=cron), {"card_render": True})
+        plugin.kv = {}
+
+        async def put(k, v):
+            plugin.kv[k] = v
+
+        async def get(k, d=None):
+            return plugin.kv.get(k, d)
+
+        async def delete(k):
+            plugin.kv.pop(k, None)
+
+        plugin.put_kv_data, plugin.get_kv_data, plugin.delete_kv_data = put, get, delete
+        sent_messages = []
+
+        async def send_message(target, chain):
+            sent_messages.append((target, chain))
+            return True
+
+        plugin.context.send_message = send_message
+        plugin.html_render = AsyncMock(return_value="/tmp/mock_card.jpg")
+        plugin._client.get_hot_topics = AsyncMock(
+            return_value={"count": 1, "items": [{"rank": 1, "title": "Hot 1"}]}
+        )
+        plugin._client.get_latest_weekly = AsyncMock(
+            return_value={"report": {"week": "2026-W50", "headline": "Weekly H"}}
+        )
+        plugin._client.get_latest_monthly = AsyncMock(
+            return_value={"report": {"month": "2026-12", "headline": "Monthly H"}}
+        )
+        plugin._client.get_selected_snapshot = AsyncMock(
+            return_value={"schemaVersion": 1, "cursor": "c0", "items": []}
+        )
+
+        handlers = star_handlers_registry.get_handlers_by_module_name(
+            AihotPlugin.__module__
+        )
+        watch_handler = next(h for h in handlers if h.handler_name == "_aihot_watch")
+        self.assertTrue(
+            any(
+                isinstance(f, PermissionTypeFilter)
+                and f.permission_type == PermissionType.ADMIN
+                for f in watch_handler.event_filters
+            )
+        )
+
+        try:
+            # Weekly & monthly push scheduling.
+            on_reply = await plugin._aihot_push(
+                _Event("tg:Group:1"), "on weekly monthly"
+            )
+            self.assertIn("每周周报推送", on_reply)
+            self.assertIn("每月月报推送", on_reply)
+            self.assertEqual(len(cron.added), 2)
+            self.assertEqual(cron.added[0]["cron_expression"], "0 8 * * mon")
+            self.assertEqual(cron.added[1]["cron_expression"], "0 8 1 * *")
+            self.assertEqual(plugin.kv[WEEKLY_PUSH_TARGETS_KV], ["tg:Group:1"])
+            self.assertEqual(plugin.kv[MONTHLY_PUSH_TARGETS_KV], ["tg:Group:1"])
+
+            status = await plugin._aihot_push(_Event("tg:Group:1"), "status")
+            self.assertIn("每周周报推送", status)
+            self.assertIn("每月月报推送", status)
+
+            # Card render on weekly push & interactive command.
+            await plugin._run_weekly_push()
+            self.assertEqual(len(sent_messages), 1)
+            self.assertTrue(
+                any(type(c).__name__ == "Image" for c in sent_messages[0][1].chain)
+            )
+            hot_res = await plugin._aihot_hot(
+                SimpleNamespace(
+                    get_platform_name=lambda: "telegram",
+                    image_result=lambda ref: f"IMAGE:{ref}",
+                    plain_result=lambda text: f"TEXT:{text}",
+                )
+            )
+            self.assertEqual(hot_res, "IMAGE:/tmp/mock_card.jpg")
+
+            # Fallback to text when html_render fails.
+            plugin.html_render.side_effect = RuntimeError("render service down")
+            fallback_res = await plugin._aihot_hot(
+                SimpleNamespace(
+                    get_platform_name=lambda: "telegram",
+                    image_result=lambda ref: f"IMAGE:{ref}",
+                    plain_result=lambda text: f"TEXT:{text}",
+                )
+            )
+            self.assertTrue(fallback_res.startswith("TEXT:AI HOT 热点榜"))
+
+            # /aihot watch commands.
+            watch_on = await plugin._aihot_watch(
+                _Event("tg:Group:1"), "add DeepSeek 论文"
+            )
+            self.assertIn("动态雷达规则", watch_on)
+            watch_status = await plugin._aihot_watch(_Event("tg:Group:1"), "status")
+            self.assertIn("DeepSeek", watch_status)
+            self.assertIn("论文", watch_status)
+            watch_clear = await plugin._aihot_watch(_Event("tg:Group:1"), "clear")
+            self.assertIn("已关闭", watch_clear)
+
+            # Unsubscribe weekly/monthly.
+            off_reply = await plugin._aihot_push(_Event("tg:Group:1"), "off")
+            self.assertIn("每周周报推送", off_reply)
+            self.assertEqual(len(cron.deleted), 2)
+        finally:
+            await plugin.terminate()
 
 
 if __name__ == "__main__":

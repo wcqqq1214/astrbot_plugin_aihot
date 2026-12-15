@@ -30,16 +30,26 @@ USER_AGENT = (
 THROTTLE_SECONDS: dict[str, int] = {
     "/api/v1/items": 60,
     "/api/v1/hot-topics": 300,
+    "/api/v1/selected/snapshot": 300,
+    "/api/v1/selected/changes": 60,
     "/api/v1/codex-resets": 600,
+    "/api/v1/claude-resets": 600,
+    "/api/v1/antigravity-resets": 600,
+    "/api/v1/grok-bot-resets": 600,
 }
-# Published per-client read limits.  The Codex reset endpoints allow one read
-# per client every 10 minutes (the upstream collection cadence), so cached
-# copies are never revalidated sooner, whatever s-maxage says.
+# Published per-client read limits.  The reset endpoints allow one read per
+# client every 10 minutes (the upstream collection cadence), so cached copies
+# are never revalidated sooner, whatever s-maxage says.
 MIN_FRESHNESS_SECONDS: dict[str, int] = {
     "/api/v1/codex-resets": 600,
+    "/api/v1/claude-resets": 600,
+    "/api/v1/antigravity-resets": 600,
+    "/api/v1/grok-bot-resets": 600,
 }
 DEFAULT_THROTTLE_SECONDS = 30
 DEFAULT_STALE_IF_ERROR_SECONDS = 300
+
+HOURLY_LIMIT_STATUSES = frozenset({566, 567})
 
 MAX_5XX_RETRIES = 3
 MAX_429_RETRIES = 3
@@ -47,6 +57,59 @@ REQUEST_TIMEOUT = 15.0
 # Each entry may hold a full response; keyword searches create one entry per
 # query, so keep the bound small.
 MAX_CACHE_ENTRIES = 128
+
+RESET_PROVIDER_ORDER = ("codex", "claude", "antigravity", "grok")
+RESET_PROVIDERS: dict[str, dict[str, str]] = {
+    "codex": {
+        "name": "Codex",
+        "source": "Tibo / Andrew",
+        "path": "/api/v1/codex-resets",
+        "recent_path": "/api/v1/codex-resets/recent",
+        "calendar_url": "https://aihot.news/codex-reset",
+    },
+    "claude": {
+        "name": "Claude",
+        "source": "ClaudeDevs / Lydia",
+        "path": "/api/v1/claude-resets",
+        "recent_path": "/api/v1/claude-resets/recent",
+        "calendar_url": "https://aihot.news/claude-reset",
+    },
+    "antigravity": {
+        "name": "Antigravity",
+        "source": "Varun",
+        "path": "/api/v1/antigravity-resets",
+        "recent_path": "/api/v1/antigravity-resets/recent",
+        "calendar_url": "https://aihot.news/antigravity-reset",
+    },
+    "grok": {
+        "name": "Grok Bot",
+        "source": "@bot",
+        "path": "/api/v1/grok-bot-resets",
+        "recent_path": "/api/v1/grok-bot-resets/recent",
+        "calendar_url": "https://aihot.news/grok-bot-reset",
+    },
+}
+RESET_PROVIDER_ALIASES: dict[str, str] = {
+    "codex": "codex",
+    "claude": "claude",
+    "antigravity": "antigravity",
+    "ag": "antigravity",
+    "agy": "antigravity",
+    "grok": "grok",
+    "grok-bot": "grok",
+    "grok_bot": "grok",
+    "grokbot": "grok",
+}
+
+
+def normalize_reset_provider(raw: str) -> str:
+    """Normalize a user-supplied reset provider name or alias."""
+
+    key = RESET_PROVIDER_ALIASES.get(str(raw or "").strip().lower())
+    if key is None:
+        raise ValueError("不支持的重置源，可选：codex、claude、antigravity、grok")
+    return key
+
 
 VALID_MODES = ("selected", "all")
 VALID_WINDOWS = ("24h", "7d")
@@ -205,6 +268,34 @@ def _validate_reset_snapshot(data: dict) -> dict:
     return data
 
 
+def _validate_selected_snapshot(data: dict) -> dict:
+    """Reject malformed selected-snapshot payloads before storing a sync cursor."""
+
+    cursor = data.get("cursor")
+    if (
+        data.get("schemaVersion") != 1
+        or not isinstance(cursor, str)
+        or not cursor.strip()
+        or not isinstance(data.get("items"), list)
+    ):
+        raise AihotDataError("AI HOT returned an invalid selected snapshot")
+    return data
+
+
+def _validate_selected_changes(data: dict) -> dict:
+    """Reject malformed selected-changes payloads before advancing a sync cursor."""
+
+    cursor = data.get("cursor")
+    if (
+        data.get("schemaVersion") != 1
+        or not isinstance(cursor, str)
+        or not cursor.strip()
+        or not isinstance(data.get("changes"), list)
+    ):
+        raise AihotDataError("AI HOT returned an invalid selected changes feed")
+    return data
+
+
 class AihotClient:
     """Thin, spec-compliant client for the AI HOT API v1.
 
@@ -226,7 +317,10 @@ class AihotClient:
             base_url=BASE_URL,
             timeout=REQUEST_TIMEOUT,
             follow_redirects=True,
-            headers={"User-Agent": USER_AGENT},
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept-Encoding": "gzip",
+            },
         )
         # url -> data, completed timestamp, freshness, stale-if-error and ETag
         self._cache: dict[str, dict[str, Any]] = {}
@@ -496,6 +590,22 @@ class AihotClient:
                 await self._sleep(delay)
                 continue
 
+            if response.status_code in HOURLY_LIMIT_STATUSES:
+                self._logger.warning(
+                    "AI HOT %s hourly IP limit hit for %s; skipping retries.",
+                    response.status_code,
+                    url,
+                )
+                stale = self._stale_result(
+                    url,
+                    cached or self._cache.get(url),
+                    time.monotonic(),
+                    f"{response.status_code} hourly limit",
+                )
+                if stale is not None:
+                    return stale
+                raise AihotAPIError.from_response(response)
+
             if 500 <= response.status_code < 600:
                 retry_5xx += 1
                 if retry_5xx > MAX_5XX_RETRIES:
@@ -566,6 +676,43 @@ class AihotClient:
             params["cursor"] = cursor
         return await self._get("/api/v1/items", params=params)
 
+    # ------------------------------------------------------- selected stream
+
+    async def get_selected_snapshot(
+        self,
+        *,
+        fields: str = "default",
+        limit: int = 1,
+        page: str | None = None,
+    ) -> dict:
+        """Fetch a page of the current selected-item snapshot and sync cursor."""
+
+        if fields not in ("default", "minimal"):
+            raise ValueError("fields 仅支持：default, minimal")
+        if not 1 <= limit <= 1000:
+            raise ValueError("数量需在 1–1000 之间")
+        params: dict[str, Any] = {"fields": fields, "limit": limit}
+        if page:
+            params["page"] = page
+        return _validate_selected_snapshot(
+            await self._get("/api/v1/selected/snapshot", params=params)
+        )
+
+    async def get_selected_changes(self, cursor: str, *, limit: int = 100) -> dict:
+        """Fetch atomic selected-item changes since ``cursor``."""
+
+        cleaned = str(cursor or "").strip()
+        if not cleaned:
+            raise ValueError("请提供同步游标")
+        if not 1 <= limit <= 100:
+            raise ValueError("数量需在 1–100 之间")
+        return _validate_selected_changes(
+            await self._get(
+                "/api/v1/selected/changes",
+                params={"cursor": cleaned, "limit": limit},
+            )
+        )
+
     # ------------------------------------------------------------ hot topics
 
     async def get_hot_topics(self) -> dict:
@@ -590,6 +737,24 @@ class AihotClient:
         """
 
         return _validate_reset_snapshot(await self._get("/api/v1/codex-resets/recent"))
+
+    async def get_resets(self, provider: str = "codex") -> dict:
+        """Fetch the complete reset calendar snapshot for a provider."""
+
+        key = normalize_reset_provider(provider)
+        if key == "codex":
+            return await self.get_codex_resets()
+        return _validate_reset_snapshot(await self._get(RESET_PROVIDERS[key]["path"]))
+
+    async def get_recent_resets(self, provider: str = "codex") -> dict:
+        """Fetch the polling reset window for a provider."""
+
+        key = normalize_reset_provider(provider)
+        if key == "codex":
+            return await self.get_recent_codex_resets()
+        return _validate_reset_snapshot(
+            await self._get(RESET_PROVIDERS[key]["recent_path"])
+        )
 
     # ----------------------------------------------------------------- stories
 
