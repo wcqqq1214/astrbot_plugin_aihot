@@ -484,6 +484,78 @@ def build_all_resets_card(
     )
 
 
+def _feed_item(
+    item: dict, pill: str, hits: list[str], *, include_category: bool = False
+) -> dict:
+    meta = _item_meta(item, include_category=include_category)
+    title = fmt._clip(item.get("title"), 180) or "（无标题）"
+    desc = fmt._clip(item.get("summary"), 300)
+    pattern = (
+        re.compile("(" + "|".join(map(re.escape, hits)) + ")", re.IGNORECASE)
+        if hits
+        else None
+    )
+    relative = ""
+    if published := item.get("publishedAt"):
+        stamp = datetime.fromisoformat(published)
+        minutes = int((datetime.now(UTC) - stamp).total_seconds() // 60)
+        if 0 <= minutes < 60:
+            relative = f"{minutes} 分钟前" if minutes else "刚刚"
+        elif minutes >= 60:
+            relative = (
+                f"{minutes // 60} 小时前"
+                if minutes < 1440
+                else f"{minutes // 1440} 天前"
+            )
+    return {
+        "pill": pill,
+        "tone": item.get("category") or "blue",
+        "title": title,
+        "desc": desc,
+        "title_parts": pattern.split(title) if pattern else [title],
+        "desc_parts": pattern.split(desc) if pattern else [desc],
+        "relative": relative,
+        "meta": meta,
+    }
+
+
+def build_items_card(
+    data: dict,
+    show: int,
+    *,
+    category: str | None = None,
+    window: str = "7d",
+    requested: int | None = None,
+    keyword: str = "",
+) -> dict | None:
+    """Build a selection or search card, leaving empty replies to the text formatter."""
+    items = fmt._dicts(data.get("items"))[:show]
+    if not items:
+        return None
+    hits = [keyword] if keyword else []
+    rows = [
+        _feed_item(item, fmt.CATEGORY_LABELS.get(item.get("category"), "动态"), hits)
+        for item in items
+    ]
+    period = "近 24 小时" if window == "24h" else "近 7 天"
+    title = (
+        f"搜索「{keyword}」"
+        if keyword
+        else fmt.CATEGORY_LABELS.get(category, "") + "精选动态"
+    )
+    card = _base_card(
+        layout="watch",
+        badge=f"{period} · {len(rows)} 条",
+        title=title,
+        notice=f"单条回复最多显示 {show} 条"
+        if requested and requested > show == len(rows)
+        else "",
+        sections=[{"title": "", "summary": "", "items": rows}],
+    )
+    card["feed"] = "search" if keyword else "items"
+    return card
+
+
 def build_watch_alert_card(
     matches: list[tuple[dict, list[str]]],
     *,
@@ -492,49 +564,20 @@ def build_watch_alert_card(
     """Build card template data for selected-changes radar matches."""
 
     card_items: list[dict[str, Any]] = []
-    now = datetime.now(UTC)
     for item, reasons in matches:
         category = fmt.CATEGORY_LABELS.get(item.get("category"))
         category_hit = category in reasons and category not in keywords
-        meta = _item_meta(item, include_category=not category_hit)
-        title = fmt._clip(item.get("title"), 180) or "（无标题）"
-        desc = fmt._clip(item.get("summary"), 300)
         hits = sorted(
             (word for word in keywords if word in reasons), key=len, reverse=True
-        )
-        pattern = (
-            re.compile("(" + "|".join(map(re.escape, hits)) + ")", re.IGNORECASE)
-            if hits
-            else None
         )
         labels = []
         if category_hit:
             labels.append(f"分类 · {category}")
         if hits:
             labels.append("关键词 · " + "、".join(hits))
-        relative = ""
-        if published := item.get("publishedAt"):
-            stamp = datetime.fromisoformat(published)
-            minutes = int((now - stamp).total_seconds() // 60)
-            if 0 <= minutes < 60:
-                relative = f"{minutes} 分钟前" if minutes else "刚刚"
-            elif minutes >= 60:
-                relative = (
-                    f"{minutes // 60} 小时前"
-                    if minutes < 1440
-                    else f"{minutes // 1440} 天前"
-                )
+        pill = "　".join(labels) or "命中：" + "、".join(reasons)
         card_items.append(
-            {
-                "pill": "　".join(labels) or "命中：" + "、".join(reasons),
-                "tone": item.get("category") or "blue",
-                "title": title,
-                "desc": desc,
-                "title_parts": pattern.split(title) if pattern else [title],
-                "desc_parts": pattern.split(desc) if pattern else [desc],
-                "relative": relative,
-                "meta": meta,
-            }
+            _feed_item(item, pill, hits, include_category=not category_hit)
         )
     sections = [{"title": "", "summary": "", "items": card_items}] if card_items else []
     return _base_card(

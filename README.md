@@ -65,7 +65,7 @@ AstrBot 本身占用了 `/reset`，所以本插件全部挂在 `/aihot` 下（�
 | `show_links` | `true` | 回复和推送中是否附带详情与原文链接 |
 | `hide_links_on_qq_official` | `true` | 在 QQ 官方平台自动隐藏链接，不影响 Telegram、OneBot 等其他平台 |
 | `image_render` | `false` | 交给 AstrBot 全局文转图渲染（仅超过全局字数阈值时转图片，主动推送不走此项） |
-| `card_render` | `false` | 将日报、周报、月报、热榜、事件时间线、重置与雷达渲染为深色卡片。长内容按完整条目分页，渲染失败时整组回退到分段文字 |
+| `card_render` | `false` | 将精选动态、搜索结果、日报、周报、月报、热榜、事件时间线、重置与雷达渲染为深色卡片。长内容按完整条目分页，渲染失败时整组回退到分段文字 |
 
 卡片使用 `assets/card.html` 和内置图标。每次最多并行渲染 3 页，按原顺序发送。相同内容的推送在本轮复用图片。热榜条形图表示信号数占本榜最高信号数的比例，榜单排序沿用 AI HOT 接口。
 
@@ -74,6 +74,6 @@ AstrBot 本身占用了 `/reset`，所以本插件全部挂在 `/aihot` 下（�
 ## 隐私与条款
 
 - **数据流**：只向 `https://aihot.news/api/v1` 发送查询必需的参数、仓库 User-Agent 和 `Accept-Encoding: gzip`，无 API Key，不发送用户 ID，也不会上传聊天记录。HTTP 缓存与冷却计数仅驻留内存；`data` 下的 KV 只存推送目标、订阅规则、游标、雷达未完成批次的已送达条目哈希与重置去重哈希，不持久化文章正文或原帖链接（重置状态自动从 v1–v3 迁移至 v4）。
-- **卡片渲染**：启用后，AstrBot 将 HTML 模板、卡片可见内容和图标交给配置的渲染服务。雷达卡片包含本次命中的订阅词。
+- **卡片渲染**：启用后，AstrBot 将 HTML 模板、卡片可见内容和图标交给配置的渲染服务。搜索卡片包含搜索词，雷达卡片包含本次命中的订阅词。
 - **使用条款**：依据《AI HOT 公开使用规则 1.0》（2026-08-10 生效），个人、公益非商业及组织内部使用免费；商业产品、客服、对外代理、公开镜像或批量公开再分发需先获得书面授权。请按实际部署场景自行合规，查看 [条款](https://aihot.news/terms)、[更新日志](https://aihot.news/changelog)、[Agent 说明](https://aihot.news/agent) 与 [OpenAPI](https://aihot.news/openapi-v1.json)。
 - **许可证**：代码采用 `AGPL-3.0-or-later`（见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)），本插件与 AI HOT 无附属关系。

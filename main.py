@@ -29,6 +29,7 @@ from .card_renderer import (
     build_all_resets_card,
     build_daily_card,
     build_hot_topics_card,
+    build_items_card,
     build_period_card,
     build_reset_card,
     build_story_card,
@@ -338,33 +339,34 @@ class AihotPlugin(Star):
     async def _aihot_items(self, event: AstrMessageEvent, args: GreedyStr):
         show = self._show_limit()
         show_links = self._show_links_for_event(event)
-        state: dict[str, object] = {"limit": 10, "title": "AI HOT 动态"}
+        limit, category, window = 10, None, "7d"
 
         async def fetch():
+            nonlocal limit, category, window
             limit, category, window = _parse_items_args(args)
-            # Fetch only what one reply can show; 0 still fails API validation.
-            fetch_limit = min(limit, show)
+            return await self._client.get_items(
+                limit=min(limit, show), category=category, window=window
+            )
+
+        def format_reply(data):
             filters: list[str] = []
             if category:
                 filters.append(CATEGORY_LABELS.get(category, category))
             if window != "7d":
                 filters.append(_WINDOW_LABELS.get(window, window))
-            state["limit"] = limit
+            title = "AI HOT 动态"
             if filters:
-                state["title"] = f"AI HOT 动态（{'｜'.join(filters)}）"
-            return await self._client.get_items(
-                limit=fetch_limit, category=category, window=window
+                title += f"（{'｜'.join(filters)}）"
+            return format_items(
+                data, show, requested=limit, title=title, show_links=show_links
             )
 
         return await self._run(
             event,
             fetch,
-            lambda data: format_items(
-                data,
-                show,
-                requested=int(state["limit"]),  # type: ignore[arg-type]
-                title=str(state["title"]),
-                show_links=show_links,
+            format_reply,
+            card_builder=lambda data: build_items_card(
+                data, show, category=category, window=window, requested=limit
             ),
         )
 
@@ -538,6 +540,9 @@ class AihotPlugin(Star):
             event,
             lambda: self._client.get_items(q=keyword, mode="all", limit=show),
             _search_formatter,
+            card_builder=lambda data: build_items_card(
+                data, show, keyword=keyword.strip()
+            ),
         )
 
     @_aihot_group.command("push")
@@ -1509,12 +1514,12 @@ class AihotPlugin(Star):
         if card_builder is not None and self._card_render_enabled():
             try:
                 card_data = card_builder(data)
-                if not self._show_links_for_event(event):
+                if card_data and not self._show_links_for_event(event):
                     card_data.pop("link_hint", None)
             except Exception:
                 self.logger.exception("AI HOT card data building failed.")
             else:
-                images = await self._render_cards(card_data)
+                images = await self._render_cards(card_data) if card_data else []
                 if images:
                     for page in images[:-1]:
                         await event.send(self._image_chain(page.image))
