@@ -1,28 +1,28 @@
 {
   "items_show_limit": {
-    "description": "单条回复中最多展示的动态条数",
+    "description": "单条回复最多展示的动态条数",
     "type": "int",
     "default": 10,
     "hint": "同时决定向 AI HOT 请求的条数，最大 30"
   },
   "push_enable": {
-    "description": "启用实验性每日定时推送；必须先在目标会话执行 /aihot push on",
+    "description": "启用每日推送（需先在目标会话执行 /aihot push on）",
     "type": "bool",
     "default": false
   },
   "push_time": {
-    "description": "每日推送时间（HH:MM，Asia/Shanghai）",
+    "description": "每日推送时间（HH:MM）",
     "type": "string",
     "default": "08:00",
     "hint": "AI HOT 日报每天 08:00（北京时间）发布"
   },
   "push_timezone": {
-    "description": "推送时区（IANA 名称）",
+    "description": "每日推送时区（IANA 名称）",
     "type": "string",
     "default": "Asia/Shanghai"
   },
   "push_include_hot": {
-    "description": "实验性每日推送同时附带当前热点榜",
+    "description": "每日推送附带热点榜",
     "type": "bool",
     "default": true
   },
@@ -30,30 +30,30 @@
     "description": "回复中显示链接",
     "type": "bool",
     "default": true,
-    "hint": "关闭后不输出详情、原文和原帖链接，来源标注改为不带链接的域名；适用于会拦截未报备链接的平台（如 QQ 官方机器人）"
+    "hint": "关闭后不输出详情、原文和原帖链接，仅保留来源标注"
   },
   "hide_links_on_qq_official": {
     "description": "QQ 官方平台自动隐藏链接",
     "type": "bool",
     "default": true,
-    "hint": "开启后即使全局启用「回复中显示链接」，在 QQ 官方机器人平台上也会自动隐藏链接，避免多平台共存时影响 Telegram/OneBot 等平台；若已在 QQ 开放平台报备域名可关闭。"
+    "hint": "开启后在 QQ 官方机器人上自动脱链，不影响 Telegram、OneBot 等其他平台；若已在 QQ 开放平台报备域名可关闭"
   },
   "image_render": {
-    "description": "长回复渲染为图片",
+    "description": "长回复交由 AstrBot 转图",
     "type": "bool",
     "default": false,
-    "hint": "开启后指令回复交给 AstrBot 文转图服务渲染，仅超过 AstrBot「文本转图像字数阈值」的回复会变成图片；图片中的链接不可点击。关闭时跟随 AstrBot 全局设置。"
+    "hint": "开启后超过 AstrBot「文本转图像字数阈值」的指令回复会转为图片；主动推送不受影响，关闭时跟随全局设置"
   },
   "card_render": {
-    "description": "启用精美 HTML 卡片图渲染",
+    "description": "启用 HTML 卡片图渲染",
     "type": "bool",
     "default": false,
-    "hint": "开启后将日报、周报、月报、热点榜、额度重置与动态雷达渲染为定制卡片图发送（包含主动推送），可避免长文刷屏并规避 QQ 官方外链限制；渲染不可用时自动回退纯文本。"
+    "hint": "将日报、周报、月报、热榜、重置与雷达通知渲染为卡片图发送（含主动推送），渲染失败时自动回退纯文本"
   },
   "user_cooldown_seconds": {
-    "description": "查询指令的单用户冷却时间（秒）",
+    "description": "查询指令单用户冷却（秒）",
     "type": "int",
     "default": 5,
-    "hint": "同一用户在同一会话中两次查询指令的最短间隔，0 表示不限制；管理员不受限制。用于避免刷屏和触发 AI HOT 的访问频率限制。"
+    "hint": "同一用户在同一会话两次查询的最短间隔，0 为不限制；管理员不受限"
   }
 }
