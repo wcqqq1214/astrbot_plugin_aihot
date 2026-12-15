@@ -29,7 +29,7 @@ USER_AGENT = (
 # over these values for the URL that returned it.
 THROTTLE_SECONDS: dict[str, int] = {
     "/api/v1/items": 60,
-    "/api/v1/hot-topics": 300,
+    "/api/v1/hot-topics": 60,
     "/api/v1/selected/snapshot": 300,
     "/api/v1/selected/changes": 60,
     "/api/v1/codex-resets": 600,
@@ -388,41 +388,31 @@ class AihotClient:
     def _remember(
         self,
         url: str,
+        path: str,
         data: dict[str, Any],
         response: httpx.Response,
-        completed_at: float,
-        *,
-        fallback: dict[str, Any] | None = None,
-        default_s_maxage: int = DEFAULT_THROTTLE_SECONDS,
-        min_s_maxage: int = 0,
-    ) -> dict[str, Any]:
-        cache_control = response.headers.get("cache-control")
-        s_maxage = _cache_control_seconds(cache_control, _S_MAXAGE_RE)
-        stale_if_error = _cache_control_seconds(cache_control, _STALE_IF_ERROR_RE)
-        previous = fallback or self._cache.get(url)
-        entry = {
+        cached: dict[str, Any] | None,
+    ) -> None:
+        # A 304 refreshes the existing representation, even without a new ETag.
+        previous = cached or {}
+        control = response.headers.get("cache-control")
+        freshness = _cache_control_seconds(control, _S_MAXAGE_RE)
+        stale = _cache_control_seconds(control, _STALE_IF_ERROR_RE)
+        if freshness is None:
+            freshness = previous.get("s_maxage", self._default_freshness(path))
+        if stale is None:
+            stale = previous.get("stale_if_error", DEFAULT_STALE_IF_ERROR_SECONDS)
+        etag = response.headers.get("etag")
+        if not etag and response.status_code == httpx.codes.NOT_MODIFIED:
+            etag = previous.get("etag")
+        self._cache[url] = {
             "data": data,
-            "at": completed_at,
-            "s_maxage": max(
-                min_s_maxage,
-                (
-                    s_maxage
-                    if s_maxage is not None
-                    else (previous or {}).get("s_maxage", default_s_maxage)
-                ),
-            ),
-            "stale_if_error": (
-                stale_if_error
-                if stale_if_error is not None
-                else (previous or {}).get(
-                    "stale_if_error", DEFAULT_STALE_IF_ERROR_SECONDS
-                )
-            ),
-            "etag": response.headers.get("etag") or None,
+            "at": time.monotonic(),
+            "s_maxage": max(self._freshness_floor(path), freshness),
+            "stale_if_error": stale,
+            "etag": etag,
         }
-        self._cache[url] = entry
         self._evict_cache()
-        return entry
 
     def _evict_cache(self) -> None:
         # Entries past their stale-if-error window can never be served again.
@@ -431,7 +421,10 @@ class AihotClient:
             u for u, e in self._cache.items() if not self._can_use_stale(e, now)
         ]:
             self._cache.pop(url, None)
-        # The two reset responses also enforce a minimum read interval. Keep
+        overflow = len(self._cache) - MAX_CACHE_ENTRIES
+        if overflow <= 0:
+            return
+        # Reset responses also enforce a minimum read interval. Keep
         # them until that interval ends; ordinary searches cannot evict them
         # and force an early re-read. They count toward the same cache bound.
         evictable = sorted(
@@ -442,20 +435,19 @@ class AihotClient:
             ),
             key=lambda url: self._cache[url]["at"],
         )
-        for url in evictable[: max(0, len(self._cache) - MAX_CACHE_ENTRIES)]:
+        for url in evictable[:overflow]:
             self._cache.pop(url, None)
 
     def _stale_result(
         self,
-        url: str,
+        path: str,
         cached: dict[str, Any] | None,
-        now: float,
         reason: str,
     ) -> dict[str, Any] | None:
-        if cached and self._can_use_stale(cached, now):
+        if cached and self._can_use_stale(cached, time.monotonic()):
             self._logger.warning(
                 "AI HOT using bounded stale cache for %s after %s.",
-                url,
+                path,
                 reason,
             )
             return cached["data"]
@@ -485,11 +477,7 @@ class AihotClient:
                 self._inflight.pop(url, None)
 
         task.add_done_callback(_remove_done)
-        try:
-            return await asyncio.shield(task)
-        finally:
-            if task.done() and self._inflight.get(url) is task:
-                self._inflight.pop(url, None)
+        return await asyncio.shield(task)
 
     async def _fetch(
         self,
@@ -501,16 +489,14 @@ class AihotClient:
         retry_5xx = 0
         headers: dict[str, str] = {}
         # Revalidate only with the entry a 304 would refer to.
-        etag = (cached or self._cache.get(url) or {}).get("etag")
+        etag = (cached or {}).get("etag")
         if etag:
             headers["If-None-Match"] = etag
 
         waited_until = 0.0
         while True:
             if self._backoff_until > waited_until and self.backoff_remaining():
-                stale = self._stale_result(
-                    url, cached, time.monotonic(), "shared backoff"
-                )
+                stale = self._stale_result(path, cached, "shared backoff")
                 if stale is not None:
                     return stale
                 raise AihotAPIError(self._backoff_status, "backoff")
@@ -519,23 +505,18 @@ class AihotClient:
             except httpx.HTTPError as exc:
                 retry_5xx += 1
                 if retry_5xx > MAX_5XX_RETRIES:
-                    stale = self._stale_result(
-                        url,
-                        cached or self._cache.get(url),
-                        time.monotonic(),
-                        "network error",
-                    )
+                    stale = self._stale_result(path, cached, "network error")
                     if stale is not None:
                         return stale
                     raise AihotError(
-                        f"Network error while requesting {url}: {exc}"
+                        f"Network error while requesting {path}: {type(exc).__name__}"
                     ) from exc
                 delay = min(2**retry_5xx, 30)
                 self._logger.warning(
                     "AI HOT network error for %s, retrying in %.1fs: %s",
-                    url,
+                    path,
                     delay,
-                    exc,
+                    type(exc).__name__,
                 )
                 await self._sleep(delay)
                 continue
@@ -545,61 +526,35 @@ class AihotClient:
                     data = response.json()
                 except (TypeError, ValueError) as exc:
                     raise AihotDataError(
-                        f"AI HOT returned invalid JSON for {url}"
+                        f"AI HOT returned invalid JSON for {path}"
                     ) from exc
                 if not isinstance(data, dict):
                     raise AihotDataError(
-                        f"AI HOT returned a non-object JSON payload for {url}"
+                        f"AI HOT returned a non-object JSON payload for {path}"
                     )
-                # Record completion only after the body has been parsed and is
-                # known to be usable; request start time must not extend TTL.
-                self._remember(
-                    url,
-                    data,
-                    response,
-                    time.monotonic(),
-                    fallback=cached,
-                    default_s_maxage=self._default_freshness(path),
-                    min_s_maxage=self._freshness_floor(path),
-                )
+                self._remember(url, path, data, response, cached)
                 return data
 
             if response.status_code == httpx.codes.NOT_MODIFIED:
-                current = cached or self._cache.get(url)
-                if current:
-                    cache_control = response.headers.get("cache-control")
-                    s_maxage = _cache_control_seconds(cache_control, _S_MAXAGE_RE)
-                    stale_if_error = _cache_control_seconds(
-                        cache_control, _STALE_IF_ERROR_RE
+                if not cached:
+                    raise AihotNotModified(
+                        f"Server returned 304 for {path} but no cached copy is available."
                     )
-                    if s_maxage is not None:
-                        current["s_maxage"] = max(s_maxage, self._freshness_floor(path))
-                    if stale_if_error is not None:
-                        current["stale_if_error"] = stale_if_error
-                    etag = response.headers.get("etag")
-                    if etag:
-                        current["etag"] = etag
-                    current["at"] = time.monotonic()
-                    return current["data"]
-                raise AihotNotModified(
-                    f"Server returned 304 for {url} but no cached copy is available."
-                )
+                self._remember(url, path, cached["data"], response, cached)
+                return cached["data"]
 
             if response.status_code == httpx.codes.TOO_MANY_REQUESTS:
                 delay = _parse_retry_after(response)
                 waited_until = self._note_backoff(delay, response.status_code)
                 retry_429 += 1
                 if retry_429 > MAX_429_RETRIES:
-                    stale = self._stale_result(
-                        url,
-                        cached or self._cache.get(url),
-                        time.monotonic(),
-                        "429 retries",
-                    )
+                    stale = self._stale_result(path, cached, "429 retries")
                     if stale is not None:
                         return stale
                     raise AihotAPIError.from_response(response)
-                self._logger.warning("AI HOT 429 for %s, retrying in %.1fs", url, delay)
+                self._logger.warning(
+                    "AI HOT 429 for %s, retrying in %.1fs", path, delay
+                )
                 await self._sleep(delay)
                 continue
 
@@ -608,13 +563,10 @@ class AihotClient:
                 self._logger.warning(
                     "AI HOT %s hourly IP limit hit for %s; skipping retries.",
                     response.status_code,
-                    url,
+                    path,
                 )
                 stale = self._stale_result(
-                    url,
-                    cached or self._cache.get(url),
-                    time.monotonic(),
-                    f"{response.status_code} hourly limit",
+                    path, cached, f"{response.status_code} hourly limit"
                 )
                 if stale is not None:
                     return stale
@@ -628,10 +580,7 @@ class AihotClient:
                     waited_until = self._note_backoff(delay, response.status_code)
                 if retry_5xx > MAX_5XX_RETRIES:
                     stale = self._stale_result(
-                        url,
-                        cached or self._cache.get(url),
-                        time.monotonic(),
-                        f"{response.status_code} retries",
+                        path, cached, f"{response.status_code} retries"
                     )
                     if stale is not None:
                         return stale
@@ -639,7 +588,7 @@ class AihotClient:
                 self._logger.warning(
                     "AI HOT %s for %s, retrying in %.1fs",
                     response.status_code,
-                    url,
+                    path,
                     delay,
                 )
                 await self._sleep(delay)

@@ -91,7 +91,8 @@ def card_pages(card: dict) -> list[dict]:
     first += _rows(card["notice"]) + bool(card.get("lead_meta"))
     if card.get("latest"):
         first += 1 + _rows(card["latest"], 22)
-    first += sum(0.5 + _rows(p) for p in card.get("digest", []))
+    if card.get("digest"):
+        first += 1.5 + sum(0.5 + _rows(p) for p in card["digest"])
     entries = []
     for section in card["sections"]:
         for index, item in enumerate(section["items"] or [None]):
@@ -121,7 +122,8 @@ def card_pages(card: dict) -> list[dict]:
                 pages[-1].append(
                     {
                         "title": section["title"],
-                        "continued": bool(index),
+                        "offset": index,
+                        "count": len(section["items"]),
                         "summary": "" if index else section["summary"],
                         "items": [],
                     }
@@ -142,10 +144,13 @@ def card_pages(card: dict) -> list[dict]:
             high, pages = middle, candidate
         else:
             low = middle + 1
-    return [
-        {**card, "sections": sections, "page": i, "total": len(pages)}
-        for i, sections in enumerate(pages, 1)
-    ]
+    result = []
+    for i, sections in enumerate(pages, 1):
+        page = {**card, "sections": sections, "page": i, "total": len(pages)}
+        if i != len(pages) and not card.get("feed"):
+            page.pop("link_hint", None)
+        result.append(page)
+    return result
 
 
 def _source_label(name: str) -> str:
@@ -307,7 +312,7 @@ def build_hot_topics_card(data: dict) -> dict[str, Any]:
     return card
 
 
-def build_story_card(data: dict, *, reference: str = "") -> dict[str, Any]:
+def build_story_card(data: dict) -> dict[str, Any]:
     """Show the AI digest and most recent coverage in the order provided."""
     story = fmt._dict(data.get("story"))
     if not story:
@@ -318,6 +323,7 @@ def build_story_card(data: dict, *, reference: str = "") -> dict[str, Any]:
         {
             "title": fmt._clip(report.get("title"), 180) or "（无标题）",
             "source": _source_label(fmt._source_name(report)),
+            "first_party": fmt._dict(report.get("source")).get("firstParty"),
             "published": _short_time(report["publishedAt"])
             if report.get("publishedAt")
             else "",
@@ -337,6 +343,10 @@ def build_story_card(data: dict, *, reference: str = "") -> dict[str, Any]:
         status=fmt._STATUS_LABELS.get(story.get("status"), "事件追踪"),
         stats=[f"{count} 篇报道", f"{story.get('sourceCount', 0)} 个来源"],
         latest=fmt._clip(story.get("latest"), 180),
+        latest_at=_short_time(story.get("latestAt")) if story.get("latestAt") else "",
+        digest_at=_short_time(story.get("digestUpdatedAt"))
+        if story.get("digestUpdatedAt")
+        else "",
         digest=[
             fmt._clip(line)
             for line in (story.get("digest") or "").splitlines()
@@ -345,8 +355,7 @@ def build_story_card(data: dict, *, reference: str = "") -> dict[str, Any]:
         report_count=count,
     )
     if fmt._link(story, "aihot"):
-        identifier = reference if reference.isdecimal() else story.get("publicId")
-        card["link_hint"] = f"/aihot link story {identifier}"
+        card["link_hint"] = "/aihot link story"
     return card
 
 
@@ -357,13 +366,13 @@ def _format_reset_card_item(
     status = view["status"]
     label = view["label"] or fmt._RESET_TYPE_LABELS.get(view["type"], "重置")
     status_label = fmt._RESET_STATUS_LABELS.get(status, "未知")
-    title = view["title"] or label
+    display_name = fmt.RESET_PROVIDER_META[provider][0]
+    title = (view["title"] or label).removeprefix(display_name + " ")
     scope = view["audience"] or view["scope"]
     item = {
         "icon": _ICONS.get(provider),
-        "provider": fmt.RESET_PROVIDER_META[provider][0],
+        "provider": display_name,
         "pill": status_label,
-        "kind": label,
         "tone": _RESET_STATUS_TONES.get(status, "slate"),
         "title": fmt._clip(title, 180),
     }
@@ -383,7 +392,6 @@ def _format_reset_card_item(
         elif schedule:
             facts.append(("原始预告", fmt._time_range(schedule)))
         item["facts"] = facts
-        item["title"] = item["title"].removeprefix(item["provider"] + " ")
         return item
 
     facts = [("适用范围", scope or "未明确")]
@@ -408,7 +416,7 @@ def _format_reset_card_item(
     for post in view["posts"]:
         if post["text"]:
             caption = post["stage"] or "来源帖"
-            if post["publishedAt"]:
+            if post["publishedAt"] and post["publishedAt"] != confirmed:
                 caption += " · " + _short_time(post["publishedAt"])
             quotes.append((caption, fmt._clip(post["text"], 240)))
     item.update(
@@ -437,7 +445,7 @@ def build_reset_card(
     badge = "重置监控：新增或更新" if notification else f"{source_label} · 额度重置"
     title = f"{display_name} 最新重置" if latest_only else f"{display_name} 重置记录"
     subtitle = (
-        f"AIHOT 核验于 {_short_time(data['checkedAt'])}"
+        f"AIHOT 最近检查 · {_short_time(data['checkedAt'])}"
         if data.get("checkedAt")
         else ""
     )
@@ -533,10 +541,12 @@ def build_items_card(
     if not items:
         return None
     hits = [keyword] if keyword else []
-    rows = [
-        _feed_item(item, fmt.CATEGORY_LABELS.get(item.get("category"), "动态"), hits)
-        for item in items
-    ]
+    rows = []
+    for number, item in enumerate(items, 1):
+        label = fmt.CATEGORY_LABELS.get(item.get("category"), "动态")
+        row = _feed_item(item, label, hits)
+        row["number"] = number
+        rows.append(row)
     period = "近 24 小时" if window == "24h" else "近 7 天"
     title = (
         f"搜索「{keyword}」"
@@ -553,6 +563,7 @@ def build_items_card(
         sections=[{"title": "", "summary": "", "items": rows}],
     )
     card["feed"] = "search" if keyword else "items"
+    card["link_hint"] = f"/aihot link {card['feed']} <序号>"
     return card
 
 

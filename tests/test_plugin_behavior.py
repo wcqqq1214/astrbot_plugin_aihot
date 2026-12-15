@@ -412,6 +412,76 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await plugin._client.close()
 
+    async def test_feed_links_follow_the_readers_card_across_pages(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from astrbot.api.event import MessageEventResult
+
+        plugin = self._push_plugin(config={"card_render": True})
+        self.addAsyncCleanup(plugin._client.close)
+        event = SimpleNamespace(
+            unified_msg_origin="tg:Group:1",
+            get_sender_id=lambda: "reader",
+            plain_result=lambda text: MessageEventResult().message(text),
+            image_result=str,
+            send=AsyncMock(),
+        )
+        items = [
+            {
+                "title": "OpenAI",
+                "summary": "文" * 220,
+                "links": {"original": f"https://news/{i}"},
+            }
+            for i in range(1, 11)
+        ]
+        plugin._client.get_items = AsyncMock(return_value={"items": items})
+        plugin.html_render = AsyncMock(return_value="https://example.org/card.jpg")
+        await plugin._aihot_search(event, "OpenAI")
+        pages = [call.args[1] for call in plugin.html_render.await_args_list]
+        self.assertGreater(len(pages), 1)
+        last = pages[-1]["sections"][0]["items"][-1]["number"]
+        reply = await plugin._aihot_link(event, "search", str(last))
+        self.assertIn("https://news/10", reply.chain[0].text)
+        self.assertIs(reply.use_t2i_, False)
+        event.get_sender_id = lambda: "other"
+        other = await plugin._aihot_link(event, "search", str(last))
+        self.assertNotIn("https://", other.chain[0].text)
+        plugin._client.get_items.assert_awaited_once()
+
+    async def test_report_link_hint_is_per_platform_and_shared_pages_render_once(self):
+        from astrbot_plugin_aihot.card_renderer import build_daily_card
+
+        plugin = self._push_plugin(config={"card_render": True})
+        self.addAsyncCleanup(plugin._client.close)
+        plugin._push_targets = ["qq_official:Group:1", "telegram:Group:2"]
+        items = [{"title": f"Item {i}", "summary": "文" * 180} for i in range(10)]
+        report = {
+            "date": "2026-12-15",
+            "links": {"aihot": "https://aihot.news/daily/2026-12-15"},
+            "sections": [{"label": "模型", "items": items}],
+        }
+        card = build_daily_card({"report": report})
+        rendered = []
+        received = {}
+
+        async def render(html, page, **kwargs):
+            url = f"https://example.org/{page['page']}/{'link' if page.get('link_hint') else 'plain'}"
+            rendered.append(url)
+            return url
+
+        async def send(target, page):
+            received.setdefault(target, []).append(page.image)
+
+        plugin.html_render = render
+        plugin._send_notification = send
+        await plugin._send_report("daily", [card], lambda links: "fallback")
+        qq, tg = (received[target] for target in plugin._push_targets)
+        self.assertTrue(qq[-1].endswith("/plain"))
+        self.assertTrue(tg[-1].endswith("/link"))
+        self.assertEqual(qq[:-1], tg[:-1])
+        self.assertEqual(len(rendered), len(tg) + 1)
+
     async def test_llm_tools_are_registered_and_return_text(self) -> None:
         from types import SimpleNamespace
         from unittest.mock import AsyncMock

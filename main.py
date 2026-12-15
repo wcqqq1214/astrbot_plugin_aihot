@@ -12,6 +12,7 @@ import asyncio
 import inspect
 import math
 import time
+from collections import OrderedDict
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -86,6 +87,7 @@ INTERACTIVE_TIMEOUT_SECONDS = 20.0
 HOT_BOARD_SIZE = 10
 # Bound on remembered senders for the per-user command cooldown.
 MAX_COOLDOWN_ENTRIES = 1024
+MAX_CARD_REPLIES = 128
 # Adapters whose send_by_session only delivers in some scenes (AstrBot skips
 # channel sends without a recently cached message ID).
 PROACTIVE_LIMITED_PLATFORMS = frozenset({"qq_official", "qq_official_webhook"})
@@ -286,13 +288,18 @@ def _parse_watch_rules(tokens: list[str]) -> tuple[list[str], list[str]]:
     return keywords, categories
 
 
-def _help_text(show_links: bool = True) -> str:
+def _help_text(show_links: bool = True, card_render: bool = False) -> str:
     link_help = (
         "· /aihot link <名次|daily|weekly|monthly|重置平台> [刊期] 获取链接\n"
         "· /aihot link story <名次|事件 ID> 事件报道原文\n"
         if show_links
         else ""
     )
+    if show_links and card_render:
+        link_help += (
+            "· /aihot link items 1 或 /aihot link search 1 取最近卡片第 1 条原文\n"
+            "· /aihot link story 取最近事件卡片的报道链接\n"
+        )
     return (
         "AI HOT 指令：\n"
         "· /aihot items [分类] [24h|7d] [数量] 最新动态（分类：模型/产品/产业/论文/技巧/观点）\n"
@@ -333,7 +340,9 @@ class AihotPlugin(Star):
 
     @_aihot_group.command("help")
     async def _aihot_help(self, event: AstrMessageEvent):
-        return event.plain_result(_help_text(self._show_links_for_event(event)))
+        return event.plain_result(
+            _help_text(self._show_links_for_event(event), self._card_render_enabled())
+        )
 
     @_aihot_group.command("items")
     async def _aihot_items(self, event: AstrMessageEvent, args: GreedyStr):
@@ -476,11 +485,31 @@ class AihotPlugin(Star):
         if not self._show_links_for_event(event):
             return event.plain_result("当前会话已关闭链接展示。")
         kind = kind.lower()
+        if kind in ("items", "search") or (kind == "story" and not issue):
+            if not self._card_render_enabled():
+                return event.plain_result(
+                    "当前未开启卡片，原文链接随文字查询结果返回。"
+                )
+            key = (event.unified_msg_origin, event.get_sender_id(), kind)
+            replies = self._card_links.get(key)
+            if not replies:
+                return event.plain_result(
+                    f"没有可用的卡片记录，请先用 /aihot {kind} 查询。"
+                )
+            if kind == "story":
+                return await self._text_reply(event, replies[0], plain=True)
+            if not issue.isdecimal() or not 1 <= int(issue) <= len(replies):
+                return event.plain_result(
+                    f"请使用 /aihot link {kind} <序号>，序号为 1–{len(replies)}。"
+                )
+            return await self._text_reply(event, replies[int(issue) - 1], plain=True)
         if kind in RESET_PROVIDERS and not issue:
             provider = RESET_PROVIDERS[kind]
-            return event.plain_result(
-                f"AI HOT · {provider['name']} 重置日历\n{provider['calendar_url']}"
-            ).use_t2i(False)
+            return await self._text_reply(
+                event,
+                f"AI HOT · {provider['name']} 重置日历\n{provider['calendar_url']}",
+                plain=True,
+            )
 
         async def fetch():
             if kind in ("daily", "weekly", "monthly"):
@@ -491,7 +520,7 @@ class AihotPlugin(Star):
             if kind.isdecimal() and 1 <= int(kind) <= HOT_BOARD_SIZE and not issue:
                 return await self._ranked_topic(int(kind))
             raise ValueError(
-                "请使用 /aihot link 1、/aihot link daily [日期] 或 /aihot link codex，也支持 weekly 和 monthly。"
+                "请使用 /aihot link 1 或 /aihot link daily [日期]。更多用法见 /aihot help。"
             )
 
         return await self._run(event, fetch, format_links, plain=True)
@@ -505,9 +534,7 @@ class AihotPlugin(Star):
             event,
             fetch,
             self._renderer(format_story, event=event),
-            card_builder=lambda data: build_story_card(
-                data, reference=public_id.strip()
-            ),
+            card_builder=build_story_card,
         )
 
     async def _resolve_story_id(self, arg: str) -> str:
@@ -1072,6 +1099,7 @@ class AihotPlugin(Star):
         self._sleep = asyncio.sleep
         self._clock = time.monotonic
         self._last_query_at: dict[str, float] = {}
+        self._card_links: OrderedDict[tuple[str, str, str], list[str]] = OrderedDict()
 
     async def initialize(self) -> None:
         """Restore reset watch, selected radar and valid scheduled pushes."""
@@ -1122,6 +1150,7 @@ class AihotPlugin(Star):
                         "AI HOT %s push cleanup failed during plugin termination.",
                         kind,
                     )
+        self._card_links.clear()
         await self._client.close()
 
     def _make_reset_monitor(self) -> ResetMonitor:
@@ -1336,18 +1365,36 @@ class AihotPlugin(Star):
 
     async def _send_report(self, schedule: str, cards: list[dict], format_text) -> None:
         """Share rendered pages and retry only the undelivered tail per session."""
-        targets = list(self._push_targets_for(schedule))
-        if not all(self._show_links_for_target(target) for target in targets):
-            for card in cards:
-                card.pop("link_hint", None)
-        images = await self._render_cards(*cards) if cards else []
+        targets = {
+            target: self._show_links_for_target(target)
+            for target in self._push_targets_for(schedule)
+        }
+        # Render shared pages once. Only a page with a link hint needs two versions.
+        pages = []
+        order = {links: [] for links in targets.values()}
+        for card in cards:
+            for page in card_pages(card):
+                if page.get("link_hint"):
+                    for links, indices in order.items():
+                        indices.append(len(pages))
+                        pages.append(page if links else {**page, "link_hint": ""})
+                else:
+                    for indices in order.values():
+                        indices.append(len(pages))
+                    pages.append(page)
+        rendered = await self._render_pages(pages) if pages else []
+        images = (
+            {links: [rendered[i] for i in indices] for links, indices in order.items()}
+            if rendered
+            else {}
+        )
+
         pending = {}
         texts = {}
-        for target in targets:
+        for target, links in targets.items():
             if images:
-                pending[target] = images
+                pending[target] = images[links]
             else:
-                links = self._show_links_for_target(target)
                 if links not in texts:
                     texts[links] = format_text(links)
                 pending[target] = split_message(
@@ -1429,11 +1476,12 @@ class AihotPlugin(Star):
             if attempt < PUSH_DAILY_RETRIES:
                 await self._sleep(PUSH_DAILY_RETRY_SECONDS)
         self.logger.warning(
-            "AI HOT push: today's daily (%s) is not published; using the newest.",
+            "AI HOT push: could not fetch the dated daily (%s); checking latest.",
             today,
         )
         try:
-            return await self._client.get_latest_daily(), False
+            latest = await self._client.get_latest_daily()
+            return latest, latest["report"]["date"] == today
         except AihotError as exc:
             self.logger.warning("AI HOT push: latest daily unavailable: %s", exc)
             return None, False
@@ -1452,7 +1500,10 @@ class AihotPlugin(Star):
     def _card_render_enabled(self) -> bool:
         return bool(self.config.get("card_render", False))
 
-    async def _render_cards(self, *cards: dict) -> list[RenderedPage]:
+    async def _render_cards(self, card: dict) -> list[RenderedPage]:
+        return await self._render_pages(card_pages(card))
+
+    async def _render_pages(self, pages: list[dict]) -> list[RenderedPage]:
         """Render pages in parallel, retaining order and whole-set text fallback."""
 
         def check_file(image: str) -> None:
@@ -1482,11 +1533,7 @@ class AihotPlugin(Star):
                 asyncio.timeout(INTERACTIVE_TIMEOUT_SECONDS),
                 asyncio.TaskGroup() as group,
             ):
-                tasks = [
-                    group.create_task(render(page))
-                    for card in cards
-                    for page in card_pages(card)
-                ]
+                tasks = [group.create_task(render(page)) for page in pages]
             return [task.result() for task in tasks]
         except Exception as exc:  # noqa: BLE001 - fall back to text
             self.logger.warning(
@@ -1512,25 +1559,48 @@ class AihotPlugin(Star):
         if err_text is not None:
             return event.plain_result(err_text)
         if card_builder is not None and self._card_render_enabled():
+            plain = True
             try:
-                card_data = card_builder(data)
-                if card_data and not self._show_links_for_event(event):
-                    card_data.pop("link_hint", None)
+                card = card_builder(data)
             except Exception:
                 self.logger.exception("AI HOT card data building failed.")
-            else:
-                images = await self._render_cards(card_data) if card_data else []
+                card = None
+            if card:
+                if not self._show_links_for_event(event):
+                    card.pop("link_hint", None)
+                images = await self._render_cards(card)
                 if images:
+                    if card.get("link_hint"):
+                        self._remember_card_links(event, card, data)
                     for page in images[:-1]:
                         await event.send(self._image_chain(page.image))
                     return event.image_result(images[-1].image)
-            plain = True
         try:
             text = formatter(data)
         except Exception:
             # An unexpected payload shape must not break the command.
             self.logger.exception("AI HOT reply rendering failed.")
             return event.plain_result("AI HOT 返回的数据格式异常，暂时无法展示。")
+        return await self._text_reply(event, text, plain=plain)
+
+    def _remember_card_links(self, event, card: dict, data: dict) -> None:
+        """Keep the displayed order even if the live feed or hot ranking changes."""
+        if kind := card.get("feed"):
+            replies = [
+                format_links(item) for item in data["items"][: self._show_limit()]
+            ]
+        elif card["layout"] == "story":
+            kind = "story"
+            replies = [format_links(data["story"])]
+        else:
+            return
+        key = (event.unified_msg_origin, event.get_sender_id(), kind)
+        self._card_links[key] = replies
+        self._card_links.move_to_end(key)
+        if len(self._card_links) > MAX_CARD_REPLIES:
+            self._card_links.popitem(last=False)
+
+    async def _text_reply(self, event, text: str, *, plain: bool):
         if not plain and self.config.get("image_render", False):
             return event.plain_result(text).use_t2i(True)
         chunks = split_message(

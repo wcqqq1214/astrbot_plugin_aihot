@@ -32,7 +32,6 @@ h1 { font-size: 1.58rem; line-height: 1.32; font-weight: 700; text-wrap: pretty;
 .notice { color: #ffcc83; margin-top: .7rem; }
 .label { margin-top: .8rem; padding: .48rem 0; color: var(--mint); border-block: 1px solid #355153; }
 h2 { font-size: 1.12rem; font-weight: 650; }
-h2 small { font-size: .8rem; margin-left: .55rem; font-weight: 450; }
 .count { font-size: .8rem; color: #9cb7b7; }
 article { padding: .86rem 0; }
 article + article, .columns { border-top: 1px solid var(--rule); }
@@ -64,7 +63,8 @@ h3 { text-wrap: balance; font-size: 1.12rem; font-weight: 650; line-height: 1.42
 .stat dd { text-align: right; }
 blockquote { margin-top: .7rem; padding: 0 0 0 .7rem; border-left: .14rem solid #55797e; color: #d5e2e4; font-size: .92rem; }
 blockquote div { color: var(--muted); margin-bottom: .18rem; font-size: .8rem; }
-.hint { padding: .65rem 0; color: #b8d4d3; }
+.hint { padding: .5rem 0; color: #b8d4d3; line-height: 1.8; }
+.hint code { font: 550 .84rem ui-monospace, monospace; color: var(--mint); }
 footer { margin-top: .5rem; padding-top: .8rem; border-top: 1px solid var(--rule); font-size: .75rem; }
 .ranked:nth-of-type(-n+3) {
   background: linear-gradient(90deg, #ff985810, transparent 90%);
@@ -82,7 +82,8 @@ footer { margin-top: .5rem; padding-top: .8rem; border-top: 1px solid var(--rule
 .provider { display: flex; gap: .5rem; align-items: center; font-weight: 650; margin-bottom: .5rem; }
 .provider img, .reset .icon { width: 1.65rem; height: 1.65rem; padding: .2rem; }
 .provider .status { margin: 0 0 0 auto; font-size: .83rem; }
-.kind { color: var(--muted); font-size: .87rem; font-weight: 500; }
+.reset .provider h3 { font-size: 1.08rem; }
+.reset .status { white-space: nowrap; }
 .overview article { padding-block: .85rem; }
 .overview .provider { font-size: 1.12rem; margin-bottom: .3rem; }
 .overview .stat { border: 0; margin: 0; padding-top: .18rem; font-size: .87rem; }
@@ -95,7 +96,8 @@ footer { margin-top: .5rem; padding-top: .8rem; border-top: 1px solid var(--rule
   width: .44rem; height: .44rem; border-radius: 50%; background: var(--mint); }
 .timeline span { display: block; color: #a4c6c6; font-size: .83rem; }
 .timeline + .meta { margin-left: 1.3rem; }
-.watch article { padding-block: 1rem; }
+.watch .number { font: 650 .85rem ui-monospace, monospace; }
+.watch .status:has(.number)::before { display: none; }
 .watch .status { color: #97d6d0; }
 .watch .paper { color: #c1b7ef; }
 .watch .ai-products { color: #9bbfe6; }
@@ -108,9 +110,10 @@ mark { background: #234541; color: #88f9e2; border-radius: .16rem; }
 .story h1 { font-size: 1.46rem; line-height: 1.36; text-wrap: balance; }
 .latest { margin: .72rem 0 .78rem; padding-left: .74rem; border-left: .15rem solid var(--mint); color: #dcedf4; }
 .latest b { color: var(--mint); font-size: .85rem; margin-right: .6rem; }
+.digest-label { display: flex; align-items: center; color: var(--mint); font-size: .88rem; margin-top: .85rem; }
 .story article { position: relative; padding: .85rem 0 .35rem 2.25rem; border: 0; }
 .story article:not(:last-child)::before { content: ""; position: absolute; left: .72rem; top: 1.7rem; height: 100%; border-left: 1px solid #45626c; }
-.story .continued-title { font-size: 1rem; color: #d1e2e7; margin-top: .75rem; }
+h1.continued-title { font-size: 1rem; color: #d1e2e7; margin-top: .75rem; }
 .story .number { position: absolute; left: 0; top: .8rem; font-size: .78rem; text-align: center; line-height: 1.5rem; width: 1.5rem; border-radius: 50%; background: #233740; color: var(--mint); }
 .story .source { display: flex; align-items: baseline; gap: .6rem; color: #a2c8d5; font-size: .84rem; margin-bottom: .16rem; }
 .story h3 { font-size: 1.03rem; font-weight: 550; text-wrap: pretty; }
@@ -169,13 +172,14 @@ section + section .label { margin-top: .36rem; }
   {% endif %}
   <h1>{{ title|e }}</h1>
 </div>
-{% if latest %}<p class="latest"><b>最新进展</b>{{ latest|e }}</p>{% endif %}
+{% if latest %}<p class="latest"><b>最新进展{% if latest_at %} · {{ latest_at|e }}{% endif %}</b>{{ latest|e }}</p>{% endif %}
+{% if digest %}<h2 class="digest-label">AI 综述{% if digest_at %}<time>更新于 {{ digest_at|e }}</time>{% endif %}</h2>{% endif %}
 {% for paragraph in digest %}<p class="lead">{{ paragraph|e }}</p>{% endfor %}
 {% if span %}<div class="period">{{ span|e }}</div>{% endif %}
 {% if subtitle %}<p class="lead">{{ subtitle|e }}</p>{% endif %}
 {% if lead_meta %}<div class="meta">{{ lead_meta|e }}</div>{% endif %}
 {% if notice %}<p class="notice">{{ notice|e }}</p>{% endif %}
-{% elif layout == "story" %}
+{% elif layout in ["story", "reset"] or feed %}
 <h1 class="continued-title">{{ title|e }}</h1>
 {% endif %}
 {% if layout == "hot" and sections %}
@@ -185,10 +189,11 @@ section + section .label { margin-top: .36rem; }
 <section>
   {% if section.title %}
   <div class="label">
-    <h2>{{ section.title|e }}{% if section.continued %}<small>续</small>{% endif %}</h2>
-    {% if layout == "story" %}
-    <span class="count">{{ section["items"][0].number }}{% if section["items"]|length > 1 %}–{{ section["items"][-1].number }}{% endif %} / {{ report_count }} 篇</span>
-    {% elif section["items"] %}<span class="count">{{ section["items"]|length }} 条</span>{% endif %}
+    <h2>{{ section.title|e }}</h2>
+    {% set size = section["items"]|length %}
+    {% if layout == "story" or size < section.count %}
+    <span class="count">{{ section.offset + 1 }}{% if size > 1 %}–{{ section.offset + size }}{% endif %} / {{ report_count if layout == "story" else section.count }} {{ "篇" if layout == "story" else "条" }}</span>
+    {% elif size %}<span class="count">{{ size }} 条</span>{% endif %}
   </div>
   {% endif %}
   {% if section.summary %}<p class="summary">{{ section.summary|e }}</p>{% endif %}
@@ -198,20 +203,23 @@ section + section .label { margin-top: .36rem; }
     <div class="copy">
       {% if layout == "story" %}
       <span class="number">{{ item.number }}</span>
-      <div class="source">{{ item.source|e }}{% if item.published %}<time>{{ item.published|e }}</time>{% endif %}</div>
+      <div class="source">{{ item.source|e }}{% if item.first_party %} · 一手来源{% endif %}{% if item.published %}<time>{{ item.published|e }}</time>{% endif %}</div>
       {% elif item.provider %}
       <div class="provider">
-        {% if layout == "overview" or (page and page > 1) %}<img src="{{ item.icon }}" alt="">{{ item.provider|e }}{% endif %}
-        {% if layout == "reset" %}<span class="kind">{{ item.kind|e }}</span>{% endif %}
+        {% if layout == "overview" %}<img src="{{ item.icon }}" alt="">{{ item.provider|e }}
+        {% else %}<h3>{{ item.title|e }}</h3>{% endif %}
         <span class="status {{ item.tone|e }}">{{ item.pill|e }}</span>
       </div>
       {% elif item.pill %}
-      <div class="status {{ item.tone|e }}">{{ item.pill|e }}<time>{{ item.relative }}</time></div>
+      <div class="status {{ item.tone|e }}">
+        {% if item.number %}<span class="number">{{ "%02d"|format(item.number) }}</span>{% endif %}
+        {{ item.pill|e }}<time>{{ item.relative }}</time>
+      </div>
       {% endif %}
       {% if layout == "watch" %}
       <h3>{{ highlight(item.title_parts) }}</h3>
       {% if item.desc %}<p class="desc">{{ highlight(item.desc_parts) }}</p>{% endif %}
-      {% else %}
+      {% elif layout != "reset" %}
       <h3>{{ item.title|e }}</h3>
       {% if item.desc %}<p class="desc">{{ item.desc|e }}</p>{% endif %}
       {% endif %}
@@ -248,10 +256,10 @@ section + section .label { margin-top: .36rem; }
 {% else %}
 {% if layout not in ["report","story","daily","week","month"] %}<p class="lead">暂无可展示的数据。</p>{% endif %}
 {% endfor %}
-{% if (hint or link_hint) and (not total or page == total) %}
+{% if hint or link_hint %}
 <div class="hint">
   {% if hint %}<div>{{ hint|e }}</div>{% endif %}
-  {% if link_hint %}<div>{{ {"hot":"查看原文", "story":"报道原文", "reset":"重置日历"}.get(layout, "阅读原刊") }}　{{ link_hint|e }}</div>{% endif %}
+  {% if link_hint %}<div>{{ {"hot":"查看原文", "watch":"查看原文", "story":"报道原文", "reset":"重置日历"}.get(layout, "阅读原刊") }}　<code>{{ link_hint|e }}</code></div>{% endif %}
 </div>
 {% endif %}
 <footer><span>{{ footer }}</span><span>{{ generated_at }}</span></footer>
