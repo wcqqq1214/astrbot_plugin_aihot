@@ -233,8 +233,8 @@ def _cache_control_seconds(header: str | None, pattern: re.Pattern[str]) -> int 
 def story_id_from_link(link: str) -> str:
     """Extract a story publicId from an AI HOT story HTML link.
 
-    The hot-topic API returns ``links.story`` as a page URL; its final path
-    segment is the publicId.  The page itself must never be requested.
+    Accept an explicit story URL pasted by a user without requesting the
+    HTML page. Board lookups use the API's storyPublicId directly.
     """
 
     path = urlsplit(link.strip()).path.rstrip("/")

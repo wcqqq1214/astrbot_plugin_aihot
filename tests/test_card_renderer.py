@@ -11,6 +11,7 @@ from card_renderer import (
     build_period_card,
     build_reset_card,
     build_watch_alert_card,
+    card_pages,
 )
 
 
@@ -46,7 +47,17 @@ class CardRendererTests(unittest.TestCase):
         )
         self.assertEqual(daily["notice"], "测试提示")
         self.assertEqual(len(daily["sections"]), 2)
-        self.assertEqual(len(daily["sections"][0]["items"]), 10)
+        pages = card_pages(daily)
+        self.assertGreater(len(pages), 1)
+        self.assertEqual(
+            [
+                item["title"]
+                for page in pages
+                for section in page["sections"]
+                for item in section["items"]
+            ],
+            [f"Item {i}" for i in range(15)] + ["快讯 1"],
+        )
 
         period = build_period_card(
             {
@@ -105,9 +116,13 @@ class CardRendererTests(unittest.TestCase):
         self.assertEqual(len(overview["sections"][0]["items"]), 2)
 
         alert = build_watch_alert_card(
-            [({"title": "命中新闻", "summary": "摘要"}, ["DeepSeek", "论文"])]
+            [({"title": "DeepSeek 论文", "category": "paper"}, ["论文", "DeepSeek"])],
+            keywords=["DeepSeek"],
         )
-        self.assertIn("命中：DeepSeek、论文", alert["sections"][0]["items"][0]["pill"])
+        hit = alert["sections"][0]["items"][0]
+        self.assertIn("分类 · 论文", hit["pill"])
+        self.assertIn("关键词 · DeepSeek", hit["pill"])
+        self.assertEqual(hit["title_parts"], ["", "DeepSeek", " 论文"])
 
     def test_empty_or_malformed_payloads_never_crash(self) -> None:
         self.assertEqual(build_daily_card({})["sections"], [])

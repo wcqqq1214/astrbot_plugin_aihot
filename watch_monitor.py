@@ -1,12 +1,15 @@
-"""Opt-in selected-changes radar with persisted cursor-only state."""
+"""Opt-in selected-changes radar with content-free delivery checkpoints."""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from itertools import batched
 
+from .card_renderer import build_watch_alert_card
 from .client import (
     HOURLY_LIMIT_STATUSES,
     VALID_CATEGORIES,
@@ -17,8 +20,7 @@ from .client import (
 from .formatter import (
     CATEGORY_LABELS,
     MAX_MESSAGE_CHARS,
-    format_watch_alert,
-    split_message,
+    iter_watch_notifications,
 )
 
 WATCH_STATE_KV = "aihot_selected_watch"
@@ -79,6 +81,8 @@ def _parse_state(raw: object) -> dict | None:
             "keywords": list(dict.fromkeys(clean_kw)),
             "categories": list(dict.fromkeys(clean_cat)),
         }
+        if sub.get("delivered"):
+            parsed[target]["delivered"] = sub["delivered"]
     if not parsed:
         return None
     return {
@@ -131,7 +135,7 @@ class SelectedWatchMonitor:
         logger,
         show_links_for_target=None,
         max_chars_for_target=None,
-        send_card=None,
+        render_cards=None,
     ) -> None:
         self.client = client
         self._load_state = load_state
@@ -143,7 +147,7 @@ class SelectedWatchMonitor:
         self._max_chars_for_target = max_chars_for_target or (
             lambda _target: MAX_MESSAGE_CHARS
         )
-        self._send_card = send_card
+        self._render_cards = render_cards
         self.state: dict | None = None
         self._config_lock = asyncio.Lock()
         self._poll_lock = asyncio.Lock()
@@ -249,9 +253,9 @@ class SelectedWatchMonitor:
             async with self._state_lock:
                 subscriptions = dict((self.state or {}).get("subscriptions", {}))
                 subscriptions[target] = {
+                    **subscriptions.get(target, {"cursor": cursor}),
                     "keywords": existing_kw + added_kw,
                     "categories": existing_cat + added_cat,
-                    "cursor": subscriptions.get(target, {}).get("cursor", cursor),
                 }
                 state = {
                     "version": WATCH_STATE_VERSION,
@@ -382,59 +386,108 @@ class SelectedWatchMonitor:
             except AihotError as exc:
                 failures.append(exc)
                 continue
-            completed = {}
+            cards = {}
+            unmatched = {}
             for target, sub in subscriptions.items():
+                delivered = set(sub.get("delivered", []))
                 matches = [
-                    (item, reasons)
-                    for item in items
-                    if (reasons := _match_item(item, sub))
+                    (version, item, reasons)
+                    for version, item in items.items()
+                    if version not in delivered and (reasons := _match_item(item, sub))
                 ]
+                if not matches:
+                    if cursor != new_cursor or delivered:
+                        unmatched[target] = sub
+                    continue
                 try:
-                    for batch in batched(matches, 12):
-                        active = (self.state or {}).get("subscriptions", {})
-                        if active.get(target) is not sub:
-                            break
-                        page = list(batch)
-                        if self._send_card and await self._send_card(target, page):
-                            continue
-                        text = format_watch_alert(
-                            page, show_links=self._show_links_for_target(target)
-                        )
-                        for chunk in split_message(
-                            text, self._max_chars_for_target(target)
-                        ):
-                            if await self._send(target, chunk) is False:
-                                raise AihotError(
-                                    "No platform accepted the selected watch alert"
-                                )
+                    await self._deliver(target, sub, matches, new_cursor, cards)
                 except Exception as exc:  # noqa: BLE001 - isolate delivery failures
                     self._logger.warning(
                         "AI HOT watch alert to %s failed: %s", target, exc
                     )
                     failures.append(exc)
-                    continue
-                if cursor != new_cursor:
-                    completed[target] = sub
-
-            async with self._state_lock:
-                current = dict((self.state or {}).get("subscriptions", {}))
-                updates = {
-                    t: {**sub, "cursor": new_cursor}
-                    for t, sub in completed.items()
-                    if current.get(t) is sub
-                }
-                if updates:
-                    state = {**self.state, "subscriptions": current | updates}
-                    if cursor == self.cursor or self.cursor not in groups:
-                        state["cursor"] = new_cursor
-                    await self._save_state(WATCH_STATE_KV, state)
-                    self.state = state
+            if unmatched:
+                await self._ack(unmatched, new_cursor)
         if failures:
             raise failures[0]
 
-    async def _changes(self, cursor: str | None) -> tuple[str, list[dict]]:
+    async def _ack(
+        self, expected: dict, cursor: str, delivered: set[str] | None = None
+    ) -> dict:
+        """Save completed pages immediately, combining sessions with no matches."""
+        async with self._state_lock:
+            current = (self.state or {}).get("subscriptions", {})
+            updates = {}
+            for target, sub in expected.items():
+                if current.get(target) is not sub:
+                    continue
+                if delivered:
+                    updates[target] = {**sub, "delivered": sorted(delivered)}
+                else:
+                    updates[target] = {**sub, "cursor": cursor}
+                    updates[target].pop("delivered", None)
+            if updates:
+                state = {**self.state, "subscriptions": current | updates}
+                # A retry at an older cursor must not rewind new subscriptions.
+                previous = next(iter(expected.values()))["cursor"]
+                if not delivered and (
+                    self.cursor == previous
+                    or self.cursor not in {s["cursor"] for s in current.values()}
+                ):
+                    state["cursor"] = cursor
+                await self._save_state(WATCH_STATE_KV, state)
+                self.state = state
+            return updates
+
+    async def _deliver(
+        self, target: str, sub: dict, matches: list, cursor: str, cards: dict
+    ) -> None:
+        delivered = set(sub.get("delivered", []))
+        remaining = len(matches)
+        for batch in batched(matches, 12):
+            page = [(item, reasons) for _, item, reasons in batch]
+            versions = [version for version, _, _ in batch]
+            images = []
+            if self._render_cards:
+                # Unmatched rules do not affect the image.
+                key = tuple(
+                    (version, tuple((r, r in sub["keywords"]) for r in reasons))
+                    for version, _, reasons in batch
+                )
+                if key not in cards:
+                    cards[key] = await self._render_cards(
+                        build_watch_alert_card(page, keywords=sub["keywords"])
+                    )
+                images = cards[key]
+            if images:
+                parts = ((image, image.count) for image in images)
+            else:
+                parts = iter_watch_notifications(
+                    page,
+                    show_links=self._show_links_for_target(target),
+                    max_chars=self._max_chars_for_target(target),
+                )
+            start = 0
+            for payload, count in parts:
+                if (self.state or {}).get("subscriptions", {}).get(target) is not sub:
+                    return
+                if await self._send(target, payload) is False:
+                    raise AihotError("No platform accepted the selected watch alert")
+                if not count:
+                    continue
+                delivered.update(versions[start : start + count])
+                start += count
+                remaining -= count
+                updates = await self._ack(
+                    {target: sub}, cursor, delivered if remaining else None
+                )
+                if not updates:
+                    return
+                sub = updates[target]
+
+    async def _changes(self, cursor: str | None) -> tuple[str, dict[str, dict]]:
         if not cursor:
-            return await self._bootstrap(), []
+            return await self._bootstrap(), {}
         items = {}
         for _ in range(MAX_CHANGES_PAGES_PER_POLL):
             try:
@@ -442,14 +495,19 @@ class SelectedWatchMonitor:
             except AihotAPIError as exc:
                 if exc.status != 409:
                     raise
-                return await self._bootstrap(), []
+                return await self._bootstrap(), {}
             for change in page["changes"]:
                 if change["op"] == "remove":
                     items.pop(change["id"], None)
                 elif change["op"] == "upsert":
-                    item = change["item"]
-                    items[item["id"]] = item
+                    items[change["item"]["id"]] = change
             cursor = page["cursor"]
             if not page["hasMore"]:
                 break
-        return cursor, list(items.values())
+        # A new edit to an already delivered ID must still reach the subscriber.
+        return cursor, {
+            hashlib.sha256(
+                json.dumps(change, sort_keys=True).encode()
+            ).hexdigest(): change["item"]
+            for change in items.values()
+        }

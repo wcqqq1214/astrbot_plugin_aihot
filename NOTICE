@@ -3,3 +3,13 @@ Copyright (C) 2026 wcqqq1214 and contributors
 This notice applies to the original source code in this repository. Third-party
 dependencies and data returned by AI HOT or its linked sources retain their own
 copyright and license terms. See LICENSE for the project license.
+
+The SVG icons in assets/icons are from Lobe Icons (https://github.com/lobehub/lobe-icons), under the MIT license in assets/icons/LICENSE.
+
+The X, GitHub and TechCrunch SVGs in assets/sources are from Simple Icons
+(https://github.com/simple-icons/simple-icons). The CC0 dedication is in
+assets/sources/LICENSE.md. The IT之家 and The Verge site icons are from
+https://www.ithome.com/img/t.png and
+https://www.theverge.com/static-assets/icons/favicon-32x32.png.
+Site icons and trademarks belong to their respective owners and identify
+the publications cited by AI HOT.

@@ -325,6 +325,8 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         )
         try:
             self.assertNotIn("https://", await plugin._aihot_hot(event))
+            plugin.config["show_links"] = True
+            self.assertNotIn("https://", await plugin._llm_hot_topics(event))
         finally:
             await plugin._client.close()
         self.assertIn("频道", plugin._proactive_note(event))
@@ -360,8 +362,12 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         plugin._client.get_hot_topics = AsyncMock(
             return_value={
                 "items": [
-                    {"rank": 1, "links": {"story": "https://aihot.news/story/s-1"}},
-                    {"rank": 2, "links": {}},
+                    {
+                        "rank": 1,
+                        "storyPublicId": "s-1",
+                        "links": {"story": "https://aihot.news/story/s-1"},
+                    },
+                    {"rank": 2, "links": {"story": "https://aihot.news/story/s-2"}},
                 ]
             }
         )
@@ -376,6 +382,33 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
             plugin._client.get_story.assert_awaited_with("abcdef")
             self.assertIn("暂无事件详情", await plugin._aihot_story(event, "2"))
             self.assertIn("没有第 3 名", await plugin._aihot_story(event, "3"))
+        finally:
+            await plugin._client.close()
+
+    async def test_link_stays_clickable_and_respects_platform_visibility(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from astrbot.api.event import MessageEventResult
+
+        plugin = self._push_plugin(config={"image_render": True, "card_render": True})
+        link = "https://aihot.news/daily/2026-12-15"
+        plugin._client.get_daily = AsyncMock(
+            return_value={"report": {"links": {"aihot": link}}}
+        )
+        event = SimpleNamespace(
+            plain_result=lambda text: MessageEventResult().message(text),
+            get_platform_name=lambda: "qq_official",
+        )
+        try:
+            result = await plugin._aihot_link(event, "daily", "2026-12-15")
+            self.assertNotIn(link, result.chain[0].text)
+            plugin._client.get_daily.assert_not_awaited()
+            event.get_platform_name = lambda: "telegram"
+            result = await plugin._aihot_link(event, "daily", "2026-12-15")
+            plugin._client.get_daily.assert_awaited_once_with("2026-12-15")
+            self.assertIn(link, result.chain[0].text)
+            self.assertIs(result.use_t2i_, False)
         finally:
             await plugin._client.close()
 
@@ -1716,6 +1749,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
     async def test_watch_retries_only_failed_session_after_restart(self):
         from unittest.mock import AsyncMock
 
+        from astrbot_plugin_aihot.card_renderer import RenderedPage, card_pages
         from astrbot_plugin_aihot.client import AihotError
         from astrbot_plugin_aihot.watch_monitor import SelectedWatchMonitor
 
@@ -1725,7 +1759,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
             "hasMore": False,
         }
         changes = [
-            {"op": "upsert", "item": {"id": str(i), "title": "DeepSeek"}}
+            {"op": "upsert", "item": {"id": str(i), "title": f"DeepSeek {i}"}}
             for i in range(13)
         ]
         client.get_selected_changes.side_effect = lambda cursor, limit: {
@@ -1734,14 +1768,32 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
             "changes": changes if cursor == "start" else [],
         }
         save = AsyncMock()
-        card = AsyncMock(side_effect=[True, True, AihotError("offline"), True, True])
+
+        async def render(card):
+            result = []
+            for page in card_pages(card):
+                items = page["sections"][0]["items"]
+                result.append(
+                    RenderedPage(",".join(item["title"] for item in items), len(items))
+                )
+            return result
+
+        received = {"ok": [], "offline": []}
+
+        async def send(target, image):
+            if target == "offline" and received[target] and not online:
+                return False
+            received[target].extend(image.image.split(","))
+            return True
+
+        online = False
         monitor = SelectedWatchMonitor(
             client,
             load_state=AsyncMock(),
             save_state=save,
             delete_state=AsyncMock(),
-            send=self.send,
-            send_card=card,
+            send=send,
+            render_cards=render,
             logger=self.logger,
         )
         self.monitors.append(monitor)
@@ -1750,24 +1802,28 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(AihotError):
             await monitor.poll()
         await monitor.close()
+        self.assertNotIn("DeepSeek 0", str(save.call_args.args[1]))
         monitor._load_state.return_value = save.call_args.args[1]
+        online = True
         await monitor.restore()
         await monitor.poll()
-        self.assertEqual(
-            [(c.args[0], len(c.args[1])) for c in card.await_args_list],
-            [("ok", 12), ("ok", 1), ("offline", 12), ("offline", 12), ("offline", 1)],
-        )
+        for titles in received.values():
+            self.assertEqual(titles, [f"DeepSeek {i}" for i in range(13)])
 
     async def test_weekly_monthly_push_watch_command_and_card_render_with_fallback(
         self,
     ):
         from datetime import datetime, timedelta
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
         from zoneinfo import ZoneInfo
 
+        from astrbot.api.event import MessageEventResult
         from astrbot.api.event.filter import PermissionType, PermissionTypeFilter
         from astrbot.core.star.star_handler import star_handlers_registry
+        from PIL import Image
 
         from astrbot_plugin_aihot.main import (
             MONTHLY_PUSH_TARGETS_KV,
@@ -1796,7 +1852,11 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
             return True
 
         plugin.context.send_message = send_message
-        plugin.html_render = AsyncMock(return_value="/tmp/mock_card.jpg")
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        image = Path(temporary.name) / "card.jpg"
+        Image.new("RGB", (1, 1)).save(image)
+        plugin.html_render = AsyncMock(return_value=str(image))
         plugin._client.get_hot_topics = AsyncMock(
             return_value={"count": 1, "items": [{"rank": 1, "title": "Hot 1"}]}
         )
@@ -1868,18 +1928,23 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
                     plain_result=lambda text: f"TEXT:{text}",
                 )
             )
-            self.assertEqual(hot_res, "IMAGE:/tmp/mock_card.jpg")
+            self.assertEqual(hot_res, f"IMAGE:{image}")
 
-            # Fallback to text when html_render fails.
-            plugin.html_render.side_effect = RuntimeError("render service down")
-            fallback_res = await plugin._aihot_hot(
-                SimpleNamespace(
-                    get_platform_name=lambda: "telegram",
-                    image_result=lambda ref: f"IMAGE:{ref}",
-                    plain_result=lambda text: f"TEXT:{text}",
+            # AstrBot can persist an HTTP error body as a .jpg instead of raising.
+            plugin.config["image_render"] = True
+            image.write_text("Service Unavailable")
+            for error in (None, RuntimeError("render service down")):
+                plugin.html_render.side_effect = error
+                fallback_res = await plugin._aihot_hot(
+                    SimpleNamespace(
+                        get_platform_name=lambda: "telegram",
+                        plain_result=lambda text: MessageEventResult().message(text),
+                    )
                 )
-            )
-            self.assertTrue(fallback_res.startswith("TEXT:AI HOT 热点榜"))
+                self.assertTrue(
+                    fallback_res.get_plain_text().startswith("AI HOT 热点榜")
+                )
+                self.assertIs(fallback_res.use_t2i_, False)
 
             # /aihot watch commands.
             watch_on = await plugin._aihot_watch(

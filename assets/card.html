@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<!-- Skip astrbot-t2i-shiki-runtime injection. These cards contain no code blocks. -->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+* { box-sizing: border-box; margin: 0; }
+html { background: #13191c; color: #f2f6f6; font-size: 3.36vw; }
+body {
+  --mint: #4ce1d1;
+  --muted: #b2c2c6;
+  --rule: #364348;
+  padding: 4.7vw 5.2vw 4vw;
+  font: 1rem/1.55 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  text-rendering: optimizeLegibility;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+header, footer, .heading, .label, .status, .row, .stat, .brand { display: flex; align-items: center; }
+header, footer, .label, .stat { justify-content: space-between; }
+header { padding-bottom: .93rem; border-bottom: 1px solid var(--rule); }
+.brand { width: 5.35rem; flex: none; }
+.edition { text-align: right; color: #c3d0d3; font-size: .83rem; margin-left: 1rem; }
+.heading { gap: .48rem; margin-top: 1.05rem; }
+.icon { flex: none; width: 1.44rem; height: 1.44rem; color: var(--mint); }
+h1 { font-size: 1.58rem; line-height: 1.32; font-weight: 700; text-wrap: pretty; }
+.daily h1, .month h1, .week h1 { font-size: 1.48rem; text-wrap: balance; }
+.lead, .summary, .desc { color: #c4d0d3; margin-top: .45rem; text-wrap: pretty; }
+.lead { margin-top: .62rem; }
+.reset .lead { font-size: .82rem; color: var(--muted); }
+.notice { color: #ffcc83; margin-top: .7rem; }
+.label { margin-top: .8rem; padding: .48rem 0; color: var(--mint); border-block: 1px solid #355153; }
+h2 { font-size: 1.12rem; font-weight: 650; }
+h2 small { font-size: .8rem; margin-left: .55rem; font-weight: 450; }
+.count { font-size: .8rem; color: #9cb7b7; }
+article { padding: .86rem 0; }
+article + article, .columns { border-top: 1px solid var(--rule); }
+h3 { text-wrap: balance; font-size: 1.12rem; font-weight: 650; line-height: 1.42; }
+.meta, .columns, footer, .hint { font-size: .8rem; color: var(--muted); }
+.meta { margin-top: .35rem; }
+.columns { display: flex; padding-top: .56rem; margin-top: .94rem; }
+.columns span:last-child { margin-left: auto; }
+.rank { flex: 0 0 1.9rem; font: 600 1.04rem/1.4 ui-monospace, monospace; color: #90a0a6; }
+.ranked { padding: .76rem 0; }
+.ranked .top { color: #ff815b; }
+.ranked:nth-of-type(2) .top { color: #ffad69; }
+.ranked:nth-of-type(3) .top { color: #efcf83; }
+.ranked h3 { font-size: 1.06rem; text-wrap: balance; word-break: normal; }
+.ranked .meta { display: flex; align-items: center; gap: .48rem; font-size: .8rem; margin-top: .35rem; line-height: 1.32; }
+.copy { flex: 1; min-width: 0; }
+.signal { flex: 0 0 3.5rem; margin-left: .65rem; text-align: right; font-weight: 600; color: var(--mint); }
+.track { margin-top: .24rem; height: .23rem; background: #314144; border-radius: 1rem; }
+.track i { display: block; height: 100%; background: currentColor; border-radius: inherit; }
+.status { gap: .42rem; margin-bottom: .45rem; font-weight: 600; font-size: .9rem; color: var(--muted); }
+.status::before { content: ""; width: .36rem; height: .36rem; border-radius: 50%; background: currentColor; flex: none; }
+.green { color: #65e6ad; }
+.amber { color: #ffcb7c; }
+.blue { color: var(--mint); }
+.reset article { margin-top: .85rem; border: none; background: #1e282c; padding: .9rem 1rem; border-radius: .65rem; }
+.stat { gap: .7rem; align-items: baseline; padding-top: .44rem; font-size: .94rem; }
+.stat:first-of-type { margin-top: .7rem; border-top: 1px solid var(--rule); padding-top: .7rem; }
+.stat dt { color: var(--muted); max-width: 48%; flex: none; }
+.stat dd { text-align: right; }
+blockquote { margin-top: .7rem; padding: 0 0 0 .7rem; border-left: .14rem solid #55797e; color: #d5e2e4; font-size: .92rem; }
+blockquote div { color: var(--muted); margin-bottom: .18rem; font-size: .8rem; }
+.hint { padding: .65rem 0; color: #b8d4d3; }
+footer { margin-top: .5rem; padding-top: .8rem; border-top: 1px solid var(--rule); font-size: .75rem; }
+.ranked:nth-of-type(-n+3) {
+  background: linear-gradient(90deg, #ff985810, transparent 90%);
+  margin-inline: -1.1rem; padding-inline: 1.1rem;
+}
+.faces { display: flex; flex: none; padding-left: .36rem; }
+.face, .provider img, .reset .icon { background: #f0f5f7; border-radius: 50%; }
+.face { width: 1.48rem; height: 1.48rem; margin-left: -.36rem; border: .09rem solid #161e21;
+  color: #153239; display: grid; place-items: center; font: 750 .59rem Arial, sans-serif; overflow: hidden; }
+.face img { width: 76%; }
+.face.ithome img { width: 100%; }
+.face.techcrunch { background: #6ded9f; }
+.face.more { background: #33464b; color: #d2e5e8; }
+.face.initials { background: #c6dbdb; }
+.provider { display: flex; gap: .5rem; align-items: center; font-weight: 650; margin-bottom: .5rem; }
+.provider img, .reset .icon { width: 1.65rem; height: 1.65rem; padding: .2rem; }
+.provider .status { margin: 0 0 0 auto; font-size: .83rem; }
+.kind { color: var(--muted); font-size: .87rem; font-weight: 500; }
+.overview article { padding-block: .85rem; }
+.overview .provider { font-size: 1.12rem; margin-bottom: .3rem; }
+.overview .stat { border: 0; margin: 0; padding-top: .18rem; font-size: .87rem; }
+.overview h3 { font-weight: 500; font-size: 1rem; color: #e1ebed; margin-bottom: .14rem; }
+.timeline { margin: .8rem 0 0 .25rem; padding: 0; list-style: none; }
+.timeline li { padding: 0 0 .6rem 1.05rem; position: relative; font-size: .94rem; }
+.timeline li:last-child { padding-bottom: 0; }
+.timeline li:not(:last-child)::before { content: ""; position: absolute; left: 0; top: .59rem; height: 100%; border-left: .1rem solid #456966; }
+.timeline li::after { content: ""; position: absolute; left: -.17rem; top: .44rem;
+  width: .44rem; height: .44rem; border-radius: 50%; background: var(--mint); }
+.timeline span { display: block; color: #a4c6c6; font-size: .83rem; }
+.timeline + .meta { margin-left: 1.3rem; }
+.watch article { padding-block: 1rem; }
+.watch .status { color: #97d6d0; }
+.watch .paper { color: #c1b7ef; }
+.watch .ai-products { color: #9bbfe6; }
+.watch .industry { color: #e6bc92; }
+.watch .tip { color: #c7d89b; }
+.watch .opinion { color: #e5aab7; }
+time { color: var(--muted); margin-left: auto; white-space: nowrap; font-weight: 400; font-size: .8rem; }
+mark { background: #234541; color: #88f9e2; border-radius: .16rem; }
+.story { --mint: #86d8ee; }
+.story h1 { font-size: 1.46rem; line-height: 1.36; text-wrap: balance; }
+.latest { margin: .72rem 0 .78rem; padding-left: .74rem; border-left: .15rem solid var(--mint); color: #dcedf4; }
+.latest b { color: var(--mint); font-size: .85rem; margin-right: .6rem; }
+.story article { position: relative; padding: .85rem 0 .35rem 2.25rem; border: 0; }
+.story article:not(:last-child)::before { content: ""; position: absolute; left: .72rem; top: 1.7rem; height: 100%; border-left: 1px solid #45626c; }
+.story .continued-title { font-size: 1rem; color: #d1e2e7; margin-top: .75rem; }
+.story .number { position: absolute; left: 0; top: .8rem; font-size: .78rem; text-align: center; line-height: 1.5rem; width: 1.5rem; border-radius: 50%; background: #233740; color: var(--mint); }
+.story .source { display: flex; align-items: baseline; gap: .6rem; color: #a2c8d5; font-size: .84rem; margin-bottom: .16rem; }
+.story h3 { font-size: 1.03rem; font-weight: 550; text-wrap: pretty; }
+.daily, .week, .month { border-top: .25rem solid var(--mint); }
+.week { --mint: #a6caff; }
+.month { --mint: #efc288; }
+.issue { display: flex; align-items: baseline; justify-content: space-between; color: var(--mint); font-size: .83rem; letter-spacing: .08em; margin-top: .95rem; font-weight: 600; }
+.issue span { font-weight: 450; font-size: .8rem; letter-spacing: 0; color: var(--muted); }
+.issue + .heading { margin-top: .48rem; }
+.period { font-size: .82rem; color: var(--muted); margin-top: .26rem; }
+section:first-of-type .label { margin-top: 1.08rem; }
+section + section .label { margin-top: .36rem; }
+.summary { margin-top: .64rem; padding-left: .6rem; border-left: .12rem solid var(--mint); font-size: .95rem; }
+
+.page { color: var(--mint); font-weight: 650; margin-left: .55rem; white-space: nowrap; }
+</style>
+</head>
+<body class="{{ layout|e }}">
+{% macro highlight(parts) -%}
+{% for part in parts %}{% if loop.index is even %}<mark>{{ part|e }}</mark>{% else %}{{ part|e }}{% endif %}{% endfor %}
+{%- endmacro %}
+<header>
+  <svg class="brand" viewBox="0 0 138 26" fill="none" stroke="currentColor" stroke-width="4.5" aria-label="AIHOT">
+    <path d="M3 24 13 2.5h1L24 24 M35 2v22 M48 2v22 M68 2v22 M48 13h20 M113 4h24 M125 4v20"/>
+    <path stroke="#30dfcd" d="M103 10a10.5 10.5 0 1 1-7-7"/>
+    <circle cx="101.5" cy="4" r="2.6" stroke="none" fill="#30dfcd"/>
+  </svg>
+  <div class="edition">{{ badge|e }}{% if total and total > 1 %}<span class="page">{{ page }} / {{ total }}</span>{% endif %}</div>
+</header>
+{% if not page or page == 1 %}
+{% if stats %}
+<div class="issue">
+  {% if layout == "story" %}STORY / {{ status|e }}
+  {% else %}{{ {"daily":"DAILY  /  本期头条", "week":"WEEKLY  /  一周回顾", "month":"MONTHLY  /  月度观察"}[layout] }}{% endif %}
+  <span>{{ stats|join("　·　")|e }}</span>
+</div>
+{% endif %}
+<div class="heading">
+  {% if layout == "reset" and sections %}
+  <img class="icon" src="{{ sections[0]['items'][0].icon }}">
+  {% elif layout in ["hot", "watch", "overview"] %}
+  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    {% if layout == "hot" %}
+    <path fill="#ff895c" stroke="none" d="M12 23C3 23 1 13 7 7c0 2 1 3 2 3 3-3 3-6 2-10 9 5 13 15 7 21-1 1-3 2-6 2Z"/>
+    <path fill="#ffdf9b" stroke="none" d="M12 22c-5-1-4-6-1-8 0 1 1 2 1 2 2-2 2-3 2-5 5 6 2 11-2 11Z"/>
+    {% elif layout == "watch" %}
+    <circle cx="12" cy="12" r="2"/><path d="M21 10a9.2 9.2 0 1 1-7-7M17 11a5.1 5.1 0 1 1-4-4m1 3 7-7"/>
+    {% else %}
+    <path d="M3 10a9 9 0 1 1 2 8M3 4v6h6m3-3v5l3 2"/>
+    {% endif %}
+  </svg>
+  {% endif %}
+  <h1>{{ title|e }}</h1>
+</div>
+{% if latest %}<p class="latest"><b>最新进展</b>{{ latest|e }}</p>{% endif %}
+{% for paragraph in digest %}<p class="lead">{{ paragraph|e }}</p>{% endfor %}
+{% if span %}<div class="period">{{ span|e }}</div>{% endif %}
+{% if subtitle %}<p class="lead">{{ subtitle|e }}</p>{% endif %}
+{% if lead_meta %}<div class="meta">{{ lead_meta|e }}</div>{% endif %}
+{% if notice %}<p class="notice">{{ notice|e }}</p>{% endif %}
+{% elif layout == "story" %}
+<h1 class="continued-title">{{ title|e }}</h1>
+{% endif %}
+{% if layout == "hot" and sections %}
+<div class="columns"><span class="rank"></span><span>事件 / 报道来源</span><span>信号数</span></div>
+{% endif %}
+{% for section in sections %}
+<section>
+  {% if section.title %}
+  <div class="label">
+    <h2>{{ section.title|e }}{% if section.continued %}<small>续</small>{% endif %}</h2>
+    {% if layout == "story" %}
+    <span class="count">{{ section["items"][0].number }}{% if section["items"]|length > 1 %}–{{ section["items"][-1].number }}{% endif %} / {{ report_count }} 篇</span>
+    {% elif section["items"] %}<span class="count">{{ section["items"]|length }} 条</span>{% endif %}
+  </div>
+  {% endif %}
+  {% if section.summary %}<p class="summary">{{ section.summary|e }}</p>{% endif %}
+  {% for item in section["items"] %}
+  <article{% if item.rank %} class="ranked row"{% endif %}>
+    {% if item.rank %}<span class="rank{% if item.rank_top %} top{% endif %}">{{ item.rank|e }}</span>{% endif %}
+    <div class="copy">
+      {% if layout == "story" %}
+      <span class="number">{{ item.number }}</span>
+      <div class="source">{{ item.source|e }}{% if item.published %}<time>{{ item.published|e }}</time>{% endif %}</div>
+      {% elif item.provider %}
+      <div class="provider">
+        {% if layout == "overview" or (page and page > 1) %}<img src="{{ item.icon }}" alt="">{{ item.provider|e }}{% endif %}
+        {% if layout == "reset" %}<span class="kind">{{ item.kind|e }}</span>{% endif %}
+        <span class="status {{ item.tone|e }}">{{ item.pill|e }}</span>
+      </div>
+      {% elif item.pill %}
+      <div class="status {{ item.tone|e }}">{{ item.pill|e }}<time>{{ item.relative }}</time></div>
+      {% endif %}
+      {% if layout == "watch" %}
+      <h3>{{ highlight(item.title_parts) }}</h3>
+      {% if item.desc %}<p class="desc">{{ highlight(item.desc_parts) }}</p>{% endif %}
+      {% else %}
+      <h3>{{ item.title|e }}</h3>
+      {% if item.desc %}<p class="desc">{{ item.desc|e }}</p>{% endif %}
+      {% endif %}
+      {% for label, value in item.facts %}
+      <dl class="stat"><dt>{{ label|e }}</dt><dd>{{ value|e }}</dd></dl>
+      {% endfor %}
+      {% if item.timeline %}
+      <ol class="timeline">
+        {% for label, value in item.timeline %}<li><span>{{ label|e }}</span>{{ value|e }}</li>{% endfor %}
+      </ol>
+      {% endif %}
+      {% if item.reason %}<p class="meta">{{ item.reason|e }}</p>{% endif %}
+      {% for label, text in item.quotes %}
+      <blockquote><div>{{ label|e }}</div>{{ text|e }}</blockquote>
+      {% endfor %}
+      {% if item.meta %}
+      <div class="meta">
+        {% if item.avatars %}<div class="faces">
+          {% for avatar in item.avatars %}
+          <span class="face {{ avatar.brand|e if avatar.icon else 'initials' }}">{% if avatar.icon %}<img src="{{ avatar.icon }}" alt="{{ avatar.label|e }}">{% else %}{{ avatar.label|e }}{% endif %}</span>
+          {% endfor %}
+          {% if item.more_sources %}<span class="face more">+{{ item.more_sources }}</span>{% endif %}
+        </div>{% endif %}
+        <span>{{ item.meta|e }}</span>
+      </div>
+      {% endif %}
+    </div>
+    {% if item.rank %}
+    <div class="signal">{{ item.signals }}<div class="track"><i style="width: {{ item.percent }}%"></i></div></div>
+    {% endif %}
+  </article>
+  {% endfor %}
+</section>
+{% else %}
+{% if layout not in ["report","story","daily","week","month"] %}<p class="lead">暂无可展示的数据。</p>{% endif %}
+{% endfor %}
+{% if (hint or link_hint) and (not total or page == total) %}
+<div class="hint">
+  {% if hint %}<div>{{ hint|e }}</div>{% endif %}
+  {% if link_hint %}<div>{{ {"hot":"查看原文", "story":"报道原文", "reset":"重置日历"}.get(layout, "阅读原刊") }}　{{ link_hint|e }}</div>{% endif %}
+</div>
+{% endif %}
+<footer><span>{{ footer }}</span><span>{{ generated_at }}</span></footer>
+</body>
+</html>

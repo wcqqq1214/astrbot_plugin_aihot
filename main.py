@@ -13,6 +13,7 @@ import inspect
 import math
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from astrbot.api import AstrBotConfig
@@ -24,12 +25,14 @@ from astrbot.core.star.filter.command import GreedyStr
 from .card_renderer import (
     CARD_RENDER_OPTIONS,
     CARD_TEMPLATE_HTML,
+    RenderedPage,
     build_all_resets_card,
     build_daily_card,
     build_hot_topics_card,
     build_period_card,
     build_reset_card,
-    build_watch_alert_card,
+    build_story_card,
+    card_pages,
 )
 from .client import (
     HOURLY_LIMIT_STATUSES,
@@ -44,6 +47,7 @@ from .client import (
 )
 from .formatter import (
     ATTR_TEXT,
+    ATTR_TEXT_NO_LINK,
     CATEGORY_LABELS,
     MAX_ITEMS_PER_REPLY,
     MAX_MESSAGE_CHARS,
@@ -53,6 +57,7 @@ from .formatter import (
     format_hot_topics,
     format_items,
     format_latest_reset,
+    format_links,
     format_period_index,
     format_period_report,
     format_story,
@@ -280,11 +285,18 @@ def _parse_watch_rules(tokens: list[str]) -> tuple[list[str], list[str]]:
     return keywords, categories
 
 
-def _help_text() -> str:
+def _help_text(show_links: bool = True) -> str:
+    link_help = (
+        "· /aihot link <名次|daily|weekly|monthly|重置平台> [刊期] 获取链接\n"
+        "· /aihot link story <名次|事件 ID> 事件报道原文\n"
+        if show_links
+        else ""
+    )
     return (
         "AI HOT 指令：\n"
         "· /aihot items [分类] [24h|7d] [数量] 最新动态（分类：模型/产品/产业/论文/技巧/观点）\n"
         "· /aihot hot 热点榜\n"
+        f"{link_help}"
         "· /aihot daily [YYYY-MM-DD] 日报\n"
         "· /aihot dailies [数量] 日报索引\n"
         "· /aihot weekly [YYYY-Www] 周报\n"
@@ -299,7 +311,7 @@ def _help_text() -> str:
         "· /aihot push on/off/status/clear [daily|weekly|monthly|all] 定时推送（管理员）\n"
         "\n推送需在目标会话执行 push on，可分别开启日报/周报/月报；clear 清空全部。"
         f"\n重置监控每 {POLL_MINUTES} 分钟检查，动态雷达每 {WATCH_POLL_MINUTES} 分钟增量追踪。"
-        "\n" + ATTR_TEXT
+        "\n" + (ATTR_TEXT if show_links else ATTR_TEXT_NO_LINK)
     )
 
 
@@ -320,7 +332,7 @@ class AihotPlugin(Star):
 
     @_aihot_group.command("help")
     async def _aihot_help(self, event: AstrMessageEvent):
-        return event.plain_result(_help_text())
+        return event.plain_result(_help_text(self._show_links_for_event(event)))
 
     @_aihot_group.command("items")
     async def _aihot_items(self, event: AstrMessageEvent, args: GreedyStr):
@@ -361,9 +373,7 @@ class AihotPlugin(Star):
         return await self._run(
             event,
             self._client.get_hot_topics,
-            self._renderer(
-                format_hot_topics, show_links=self._show_links_for_event(event)
-            ),
+            self._renderer(format_hot_topics, event=event),
             card_builder=build_hot_topics_card,
         )
 
@@ -371,12 +381,8 @@ class AihotPlugin(Star):
     async def _aihot_daily(self, event: AstrMessageEvent, date: str = ""):
         return await self._run(
             event,
-            lambda: (
-                self._client.get_daily(date)
-                if date
-                else self._client.get_latest_daily()
-            ),
-            self._renderer(format_daily, show_links=self._show_links_for_event(event)),
+            lambda: self._report("daily", date),
+            self._renderer(format_daily, event=event),
             card_builder=build_daily_card,
         )
 
@@ -385,25 +391,19 @@ class AihotPlugin(Star):
         return await self._run(
             event,
             lambda: self._client.get_dailies(limit=limit),
-            self._renderer(
-                format_dailies_index, show_links=self._show_links_for_event(event)
-            ),
+            self._renderer(format_dailies_index, event=event),
         )
 
     @_aihot_group.command("weekly")
     async def _aihot_weekly(self, event: AstrMessageEvent, week: str = ""):
         return await self._run(
             event,
-            lambda: (
-                self._client.get_weekly(week)
-                if week
-                else self._client.get_latest_weekly()
-            ),
+            lambda: self._report("weekly", week),
             self._renderer(
                 format_period_report,
                 kind="周报",
                 period_key="week",
-                show_links=self._show_links_for_event(event),
+                event=event,
             ),
             card_builder=lambda data: build_period_card(
                 data, kind="周报", period_key="week"
@@ -419,7 +419,7 @@ class AihotPlugin(Star):
                 format_period_index,
                 kind="周报",
                 period_key="week",
-                show_links=self._show_links_for_event(event),
+                event=event,
             ),
         )
 
@@ -427,16 +427,12 @@ class AihotPlugin(Star):
     async def _aihot_monthly(self, event: AstrMessageEvent, month: str = ""):
         return await self._run(
             event,
-            lambda: (
-                self._client.get_monthly(month)
-                if month
-                else self._client.get_latest_monthly()
-            ),
+            lambda: self._report("monthly", month),
             self._renderer(
                 format_period_report,
                 kind="月报",
                 period_key="month",
-                show_links=self._show_links_for_event(event),
+                event=event,
             ),
             card_builder=lambda data: build_period_card(
                 data, kind="月报", period_key="month"
@@ -452,9 +448,51 @@ class AihotPlugin(Star):
                 format_period_index,
                 kind="月报",
                 period_key="month",
-                show_links=self._show_links_for_event(event),
+                event=event,
             ),
         )
+
+    async def _report(self, kind: str, issue: str) -> dict:
+        current, by_issue = {
+            "daily": (self._client.get_latest_daily, self._client.get_daily),
+            "weekly": (self._client.get_latest_weekly, self._client.get_weekly),
+            "monthly": (self._client.get_latest_monthly, self._client.get_monthly),
+        }[kind]
+        return await (by_issue(issue) if issue else current())
+
+    async def _ranked_topic(self, rank: int) -> dict:
+        hot = await self._client.get_hot_topics()
+        for topic in hot["items"]:
+            if topic["rank"] == rank:
+                return topic
+        raise ValueError(f"热点榜当前没有第 {rank} 名")
+
+    @_aihot_group.command("link")
+    async def _aihot_link(
+        self, event: AstrMessageEvent, kind: str = "", issue: str = ""
+    ):
+        if not self._show_links_for_event(event):
+            return event.plain_result("当前会话已关闭链接展示。")
+        kind = kind.lower()
+        if kind in RESET_PROVIDERS and not issue:
+            provider = RESET_PROVIDERS[kind]
+            return event.plain_result(
+                f"AI HOT · {provider['name']} 重置日历\n{provider['calendar_url']}"
+            ).use_t2i(False)
+
+        async def fetch():
+            if kind in ("daily", "weekly", "monthly"):
+                return (await self._report(kind, issue))["report"]
+            if kind == "story" and issue:
+                data = await self._client.get_story(await self._resolve_story_id(issue))
+                return data["story"]
+            if kind.isdecimal() and 1 <= int(kind) <= HOT_BOARD_SIZE and not issue:
+                return await self._ranked_topic(int(kind))
+            raise ValueError(
+                "请使用 /aihot link 1、/aihot link daily [日期] 或 /aihot link codex，也支持 weekly 和 monthly。"
+            )
+
+        return await self._run(event, fetch, format_links, plain=True)
 
     @_aihot_group.command("story")
     async def _aihot_story(self, event: AstrMessageEvent, public_id: GreedyStr):
@@ -464,7 +502,10 @@ class AihotPlugin(Star):
         return await self._run(
             event,
             fetch,
-            self._renderer(format_story, show_links=self._show_links_for_event(event)),
+            self._renderer(format_story, event=event),
+            card_builder=lambda data: build_story_card(
+                data, reference=public_id.strip()
+            ),
         )
 
     async def _resolve_story_id(self, arg: str) -> str:
@@ -473,17 +514,10 @@ class AihotPlugin(Star):
         arg = str(arg or "").strip()
         if arg.isdigit() and 1 <= int(arg) <= HOT_BOARD_SIZE:
             rank = int(arg)
-            hot = await self._client.get_hot_topics()
-            items = hot.get("items")
-            for topic in items if isinstance(items, list) else []:
-                if not isinstance(topic, dict) or topic.get("rank") != rank:
-                    continue
-                links = topic.get("links")
-                link = links.get("story") if isinstance(links, dict) else None
-                if not link:
-                    raise ValueError(f"热点榜第 {rank} 名暂无事件详情")
-                return story_id_from_link(str(link))
-            raise ValueError(f"热点榜当前没有第 {rank} 名")
+            topic = await self._ranked_topic(rank)
+            if not topic.get("storyPublicId"):
+                raise ValueError(f"热点榜第 {rank} 名暂无事件详情")
+            return topic["storyPublicId"]
         if arg.startswith(("http://", "https://")):
             return story_id_from_link(arg)
         return arg
@@ -993,7 +1027,10 @@ class AihotPlugin(Star):
         return await self._fetch_text(
             lambda: self._client.get_items(q=query, mode="all", limit=show),
             lambda data: format_items(
-                data, show, title=f"搜索“{query}”", show_links=self._show_links()
+                data,
+                show,
+                title=f"搜索“{query}”",
+                show_links=self._show_links_for_event(event),
             ),
         )
 
@@ -1002,7 +1039,7 @@ class AihotPlugin(Star):
         """获取 AI HOT 最新一期 AI 日报。用户想了解今天或最近的 AI 行业要闻时调用。"""
 
         return await self._fetch_text(
-            self._client.get_latest_daily, self._renderer(format_daily)
+            self._client.get_latest_daily, self._renderer(format_daily, event=event)
         )
 
     @filter.llm_tool(name="aihot_hot_topics")
@@ -1010,13 +1047,14 @@ class AihotPlugin(Star):
         """获取 AI HOT 当前多来源 AI 热点榜 Top 10。用户询问现在 AI 圈最热的话题时调用。"""
 
         return await self._fetch_text(
-            self._client.get_hot_topics, self._renderer(format_hot_topics)
+            self._client.get_hot_topics, self._renderer(format_hot_topics, event=event)
         )
 
     def __init__(self, context: Context, config: AstrBotConfig | None = None) -> None:
         super().__init__(context)
         self.config = config if config is not None else AstrBotConfig()
         self._client = AihotClient(logger=self.logger)
+        self._render_slots = asyncio.Semaphore(3)
         self._reset_monitor = self._make_reset_monitor()
         self._watch_monitor = self._make_watch_monitor()
         self._push_targets: list[str] = []
@@ -1087,12 +1125,12 @@ class AihotPlugin(Star):
             load_state=lambda key, default: self.get_kv_data(key, default),
             save_state=lambda key, value: self.put_kv_data(key, value),
             delete_state=lambda key: self.delete_kv_data(key),
-            send=self._send_reset_notification,
+            send=self._send_notification,
             logger=self.logger,
             show_links=self._show_links,
             show_links_for_target=self._show_links_for_target,
             max_chars_for_target=self._message_limit_for_target,
-            send_card=self._send_reset_card,
+            render_cards=self._render_cards if self._card_render_enabled() else None,
         )
 
     def _make_watch_monitor(self) -> SelectedWatchMonitor:
@@ -1101,45 +1139,20 @@ class AihotPlugin(Star):
             load_state=lambda key, default: self.get_kv_data(key, default),
             save_state=lambda key, value: self.put_kv_data(key, value),
             delete_state=lambda key: self.delete_kv_data(key),
-            send=self._send_reset_notification,
+            send=self._send_notification,
             logger=self.logger,
             show_links_for_target=self._show_links_for_target,
             max_chars_for_target=self._message_limit_for_target,
-            send_card=self._send_watch_card,
+            render_cards=self._render_cards if self._card_render_enabled() else None,
         )
 
-    async def _send_reset_notification(self, target: str, text: str) -> bool:
-        return await self.context.send_message(target, MessageChain().message(text))
-
-    async def _send_reset_card(self, target: str, provider: str, data: dict) -> bool:
-        if not self._card_render_enabled():
-            return False
-        image_ref = await self._render_card_image(
-            build_reset_card(data, provider=provider, notification=True)
+    async def _send_notification(self, target: str, page: str | RenderedPage) -> bool:
+        chain = (
+            MessageChain().message(page)
+            if isinstance(page, str)
+            else self._image_chain(page.image)
         )
-        if not image_ref:
-            return False
-        delivered = await self.context.send_message(
-            target, self._image_chain(image_ref)
-        )
-        if delivered is False:
-            raise AihotError("No platform accepted the reset notification")
-        return True
-
-    async def _send_watch_card(
-        self, target: str, matches: list[tuple[dict, list[str]]]
-    ) -> bool:
-        if not self._card_render_enabled():
-            return False
-        image_ref = await self._render_card_image(build_watch_alert_card(matches))
-        if not image_ref:
-            return False
-        delivered = await self.context.send_message(
-            target, self._image_chain(image_ref)
-        )
-        if delivered is False:
-            raise AihotError("No platform accepted the selected watch alert")
-        return True
+        return await self.context.send_message(target, chain)
 
     # ----------------------------------------------------------------- push
 
@@ -1243,46 +1256,24 @@ class AihotPlugin(Star):
         if daily is None and hot is None:
             self.logger.warning("AI HOT push: nothing to send, skipped.")
             return
+        cards = []
         if self._card_render_enabled():
-            card_images: list[str] = []
             if daily is not None:
                 notice = "" if is_today else "今日日报暂未发布，以下为最近一期。"
-                img = await self._render_card_image(
-                    build_daily_card(daily, notice=notice)
-                )
-                if img:
-                    card_images.append(img)
+                cards.append(build_daily_card(daily, notice=notice))
             if hot is not None:
-                img = await self._render_card_image(build_hot_topics_card(hot))
-                if img:
-                    card_images.append(img)
-            if len(card_images) == (daily is not None) + (hot is not None):
-                for target in list(self._push_targets):
-                    for img in card_images:
-                        await self._deliver_push_chain(
-                            target, self._image_chain(img), "daily"
-                        )
-                return
-        rendered: dict[bool, str] = {}
-        # Snapshot targets: a command may edit the list while delivering.
-        for target in list(self._push_targets):
-            show_links = self._show_links_for_target(target)
-            if show_links not in rendered:
-                rendered[show_links] = self._format_push_text(
-                    daily, is_today, hot, show_links=show_links
-                )
-            chunks = split_message(
-                rendered[show_links], self._message_limit_for_target(target)
-            )
-            for chunk in chunks:
-                if not await self._deliver_push_chain(
-                    target, MessageChain().message(chunk), "daily"
-                ):
-                    break
+                cards.append(build_hot_topics_card(hot))
+        await self._send_report(
+            "daily",
+            cards,
+            lambda links: self._format_push_text(
+                daily, is_today, hot, show_links=links
+            ),
+        )
 
     async def _run_weekly_push(self) -> None:
         await self._run_period_push(
-            targets=self._weekly_push_targets,
+            schedule="weekly",
             fetcher=self._client.get_latest_weekly,
             kind="周报",
             period_key="week",
@@ -1290,7 +1281,7 @@ class AihotPlugin(Star):
 
     async def _run_monthly_push(self) -> None:
         await self._run_period_push(
-            targets=self._monthly_push_targets,
+            schedule="monthly",
             fetcher=self._client.get_latest_monthly,
             kind="月报",
             period_key="month",
@@ -1299,12 +1290,12 @@ class AihotPlugin(Star):
     async def _run_period_push(
         self,
         *,
-        targets: list[str],
+        schedule: str,
         fetcher,
         kind: str,
         period_key: str,
     ) -> None:
-        if not targets:
+        if not self._push_targets_for(schedule):
             return
         today = datetime.now(ZoneInfo(DAILY_TIMEZONE)).date()
         if period_key == "week":
@@ -1327,45 +1318,63 @@ class AihotPlugin(Star):
                 "AI HOT report %s not yet published; skipping push.", expected
             )
             return
+        cards = []
         if self._card_render_enabled():
-            img = await self._render_card_image(
-                build_period_card(data, kind=kind, period_key=period_key)
-            )
-            if img:
-                for target in list(targets):
-                    await self._deliver_push_chain(
-                        target, self._image_chain(img), period_key
-                    )
-                return
-        rendered: dict[bool, str] = {}
-        for target in list(targets):
-            show_links = self._show_links_for_target(target)
-            if show_links not in rendered:
-                rendered[show_links] = format_period_report(
-                    data, kind=kind, period_key=period_key, show_links=show_links
-                )
-            for chunk in split_message(
-                rendered[show_links], self._message_limit_for_target(target)
-            ):
-                if not await self._deliver_push_chain(
-                    target, MessageChain().message(chunk), period_key
-                ):
-                    break
+            cards.append(build_period_card(data, kind=kind, period_key=period_key))
+        await self._send_report(
+            schedule,
+            cards,
+            lambda links: format_period_report(
+                data, kind=kind, period_key=period_key, show_links=links
+            ),
+        )
 
-    async def _deliver_push_chain(
-        self, target: str, chain: MessageChain, kind: str
-    ) -> bool:
-        try:
-            delivered = await self.context.send_message(target, chain)
-        except Exception as exc:  # noqa: BLE001 - never break scheduler loop
-            self.logger.error("AI HOT %s push to %s failed: %s", kind, target, exc)
-            return False
-        if delivered is False:
-            self.logger.warning(
-                "AI HOT push: no running platform matches target %s.", target
-            )
-            return False
-        return True
+    async def _send_report(self, schedule: str, cards: list[dict], format_text) -> None:
+        """Share rendered pages and retry only the undelivered tail per session."""
+        targets = list(self._push_targets_for(schedule))
+        if not all(self._show_links_for_target(target) for target in targets):
+            for card in cards:
+                card.pop("link_hint", None)
+        images = await self._render_cards(*cards) if cards else []
+        pending = {}
+        texts = {}
+        for target in targets:
+            if images:
+                pending[target] = images
+            else:
+                links = self._show_links_for_target(target)
+                if links not in texts:
+                    texts[links] = format_text(links)
+                pending[target] = split_message(
+                    texts[links], self._message_limit_for_target(target)
+                )
+
+        # Give every subscriber a first attempt before retrying failed pages.
+        for attempt in range(2):
+            retry = {}
+            for target, pages in pending.items():
+                for index, page in enumerate(pages):
+                    if target not in self._push_targets_for(schedule):
+                        break
+                    try:
+                        sent = await self._send_notification(target, page)
+                        if sent is not False:
+                            continue
+                        self.logger.warning(
+                            "AI HOT push: no running platform matches target %s.",
+                            target,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - isolate adapter failures
+                        self.logger.error(
+                            "AI HOT %s push to %s failed: %s", schedule, target, exc
+                        )
+                    if not attempt and len(pages) > 1:
+                        retry[target] = pages[index:]
+                    break
+            if not retry:
+                return
+            pending = retry
+            await self._sleep(5)
 
     async def _fetch_push_data(self) -> tuple[dict | None, bool, dict | None]:
         daily, is_today = await self._fetch_push_daily()
@@ -1438,25 +1447,47 @@ class AihotPlugin(Star):
     def _card_render_enabled(self) -> bool:
         return bool(self.config.get("card_render", False))
 
-    async def _render_card_image(self, card_data: dict) -> str | None:
-        if not self._card_render_enabled():
-            return None
-        try:
-            image_ref = await asyncio.wait_for(
-                self.html_render(
+    async def _render_cards(self, *cards: dict) -> list[RenderedPage]:
+        """Render pages in parallel, retaining order and whole-set text fallback."""
+
+        def check_file(image: str) -> None:
+            # AstrBot saves HTTP error bodies to .jpg paths as well.
+            with Path(image).open("rb") as file:
+                if not file.read(4).startswith((b"\xff\xd8\xff", b"\x89PNG")):
+                    raise AihotError("Render service did not return an image")
+
+        async def render(page: dict) -> RenderedPage:
+            async with self._render_slots:
+                image = await self.html_render(
                     CARD_TEMPLATE_HTML,
-                    card_data,
+                    page,
                     return_url=False,
                     options=CARD_RENDER_OPTIONS,
-                ),
-                INTERACTIVE_TIMEOUT_SECONDS,
-            )
-            return str(image_ref) if image_ref else None
-        except Exception as exc:  # noqa: BLE001 - fallback to text smoothly
+                )
+                if not image:
+                    raise AihotError("Empty card render")
+                if not image.startswith(("http://", "https://")):
+                    await asyncio.to_thread(check_file, image)
+                return RenderedPage(
+                    image, sum(len(s["items"]) for s in page["sections"])
+                )
+
+        try:
+            async with (
+                asyncio.timeout(INTERACTIVE_TIMEOUT_SECONDS),
+                asyncio.TaskGroup() as group,
+            ):
+                tasks = [
+                    group.create_task(render(page))
+                    for card in cards
+                    for page in card_pages(card)
+                ]
+            return [task.result() for task in tasks]
+        except Exception as exc:  # noqa: BLE001 - fall back to text
             self.logger.warning(
-                "AI HOT card render failed; falling back to text: %s", exc
+                "AI HOT card render failed; falling back to text: %r", exc
             )
-            return None
+            return []
 
     @staticmethod
     def _image_chain(image_ref: str) -> MessageChain:
@@ -1464,14 +1495,9 @@ class AihotPlugin(Star):
             return MessageChain().url_image(image_ref)
         return MessageChain().file_image(image_ref)
 
-    @staticmethod
-    def _image_result(event, image_ref: str):
-        make_image = getattr(event, "image_result", None)
-        if callable(make_image):
-            return make_image(image_ref)
-        return event.plain_result(image_ref)
-
-    async def _run(self, event, coro_factory, formatter, *, card_builder=None):
+    async def _run(
+        self, event, coro_factory, formatter, *, card_builder=None, plain=False
+    ):
         """Run an API call with shared user-facing error handling."""
 
         wait = self._cooldown_remaining(event)
@@ -1483,34 +1509,32 @@ class AihotPlugin(Star):
         if card_builder is not None and self._card_render_enabled():
             try:
                 card_data = card_builder(data)
+                if not self._show_links_for_event(event):
+                    card_data.pop("link_hint", None)
             except Exception:
                 self.logger.exception("AI HOT card data building failed.")
             else:
-                image_ref = await self._render_card_image(card_data)
-                if image_ref:
-                    return self._image_result(event, image_ref)
+                images = await self._render_cards(card_data)
+                if images:
+                    for page in images[:-1]:
+                        await event.send(self._image_chain(page.image))
+                    return event.image_result(images[-1].image)
+            plain = True
         try:
             text = formatter(data)
         except Exception:
             # An unexpected payload shape must not break the command.
             self.logger.exception("AI HOT reply rendering failed.")
             return event.plain_result("AI HOT 返回的数据格式异常，暂时无法展示。")
-        if self.config.get("image_render", False):
-            result = event.plain_result(text)
-            use_t2i = getattr(result, "use_t2i", None)
-            if callable(use_t2i):
-                # AstrBot renders only replies above its t2i_word_threshold.
-                use_t2i(True)
-            return result
+        if not plain and self.config.get("image_render", False):
+            return event.plain_result(text).use_t2i(True)
         chunks = split_message(
             text, self._message_limit_for_platform(self._event_platform(event))
         )
-        send = getattr(event, "send", None)
-        if len(chunks) > 1 and callable(send):
-            for chunk in chunks[:-1]:
-                await send(MessageChain().message(chunk))
-            return event.plain_result(chunks[-1])
-        return event.plain_result(text)
+        for chunk in chunks[:-1]:
+            await event.send(MessageChain().message(chunk))
+        result = event.plain_result(chunks[-1])
+        return result.use_t2i(False) if plain else result
 
     async def _fetch_data(self, coro_factory) -> tuple[object | None, str | None]:
         """Fetch raw payload; every failure becomes a short Chinese message."""
@@ -1631,10 +1655,10 @@ class AihotPlugin(Star):
     def _message_limit_for_target(self, target: str) -> int:
         return self._message_limit_for_platform(self._platform_for_target(target))
 
-    def _renderer(self, func, *args, show_links: bool | None = None, **kwargs):
+    def _renderer(self, func, *args, event=None, **kwargs):
         """Bind display options from config to one formatter."""
 
-        resolved_links = self._show_links() if show_links is None else show_links
+        resolved_links = self._show_links_for_event(event)
         return lambda data: func(data, *args, **kwargs, show_links=resolved_links)
 
     @staticmethod

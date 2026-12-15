@@ -8,8 +8,8 @@ import json
 import time
 from collections.abc import Iterable
 from datetime import UTC, datetime
-from itertools import batched
 
+from .card_renderer import RenderedPage, build_reset_card
 from .client import (
     HOURLY_LIMIT_STATUSES,
     RESET_PROVIDER_ORDER,
@@ -46,7 +46,9 @@ _RENDERED_TEXT_PREFIX = "display-v2:"
 def _fingerprint(event: dict) -> str:
     """Reproduce the v2 whole-event hash only while migrating old state."""
 
-    return FINGERPRINT_PREFIX + _digest(codex_reset_view(event))
+    view = codex_reset_view(event)
+    del view["audience"]
+    return FINGERPRINT_PREFIX + _digest(view)
 
 
 def _legacy_matches(event: dict, fingerprint: str) -> bool:
@@ -103,11 +105,12 @@ def _source_view(event: dict) -> dict:
             source["excerpt"] = _digest(codex_reset_post_view(excerpt))
         posts.append(source)
     return {
+        "audience": _digest(view["audience"]),
         "fields": _digest(
             {
                 key: value
                 for key, value in view.items()
-                if key not in ("posts", "postCount")
+                if key not in ("posts", "postCount", "audience")
             }
         ),
         "posts": posts,
@@ -142,6 +145,9 @@ def _source_changed(previous: dict, current: dict) -> bool:
     if previous["fields"] != current["fields"] or len(previous["posts"]) != len(
         current["posts"]
     ):
+        return True
+    # Adopt localized audiences silently on the first poll after upgrading.
+    if "audience" in previous and previous["audience"] != current["audience"]:
         return True
     before = {post["key"]: post for post in previous["posts"]}
     after = {post["key"]: post for post in current["posts"]}
@@ -289,7 +295,7 @@ class ResetMonitor:
         show_links=lambda: True,
         show_links_for_target=None,
         max_chars_for_target=None,
-        send_card=None,
+        render_cards=None,
     ) -> None:
         self.client = client
         self._load_state = load_state
@@ -308,7 +314,7 @@ class ResetMonitor:
         self._show_links = show_links
         self._show_links_for_target = show_links_for_target
         self._max_chars_for_target = max_chars_for_target
-        self._send_card = send_card
+        self._render_cards = render_cards
         self._last_full_sync: dict[str, float | None] = {}
         # Runtime health for status replies; not persisted.
         self.last_success_at: datetime | None = None
@@ -604,10 +610,15 @@ class ResetMonitor:
                 self._logger.warning("AI HOT %s reset poll failed: %s", provider, exc)
                 failures.append(exc)
                 continue
+            # The snapshot is shared. Only the set of unacknowledged IDs differs.
+            views = {event["id"]: _source_view(event) for event in data["events"]}
+            cards: dict[tuple[str, ...], list[RenderedPage]] = {}
             provider_failed = False
             for target, generation in subscribers:
                 try:
-                    await self._deliver(target, provider, generation, data, use_full)
+                    await self._deliver(
+                        target, provider, generation, data, use_full, views, cards
+                    )
                 except Exception as exc:  # noqa: BLE001 - other sessions still get theirs
                     self._logger.warning(
                         "AI HOT %s reset notification to %s failed: %s",
@@ -634,21 +645,22 @@ class ResetMonitor:
         generation: object,
         data: dict,
         full: bool,
+        views: dict[str, dict],
+        cards: dict[tuple[str, ...], list[RenderedPage]],
     ) -> None:
         if self._generations.get((target, provider)) is not generation:
             return
         previous = self.event_states(target, provider)
         if full:
             # Replace the full snapshot so withdrawn entries do not linger.
-            current = {event["id"] for event in data["events"]}
-            acknowledged = {k: v for k, v in previous.items() if k in current}
+            acknowledged = {k: v for k, v in previous.items() if k in views}
         else:
             # The recent window omits older events; keep their baseline.
             acknowledged = dict(previous)
         changed: list[dict] = []
         pending: dict[str, dict] = {}
         for event in data["events"]:
-            view = _source_view(event)
+            view = views[event["id"]]
             old_view = previous.get(event["id"])
             if isinstance(old_view, dict):
                 view = _merge_source_view(
@@ -664,30 +676,41 @@ class ResetMonitor:
                 continue
             changed.append(event)
             pending[event["id"]] = view
-        for batch in batched(changed, 10):
-            if self._generations.get((target, provider)) is not generation:
-                return
-            page = {**data, "events": list(batch)}
-            if self._send_card and await self._send_card(target, provider, page):
-                for event in batch:
-                    acknowledged[event["id"]] = pending[event["id"]]
-                if not await self._ack(target, provider, generation, acknowledged):
-                    return
-                continue
-            for text, completed in iter_reset_notifications(
-                page,
-                provider=provider,
-                show_links=self._target_show_links(target),
-                max_chars=self._target_max_chars(target),
-            ):
+        if not changed:
+            await self._ack(target, provider, generation, acknowledged)
+            return
+
+        snapshot = {**data, "events": changed}
+        ids = tuple(pending)
+        if self._render_cards and ids not in cards:
+            cards[ids] = await self._render_cards(
+                build_reset_card(snapshot, provider=provider, notification=True)
+            )
+        if images := cards.get(ids):
+            start = 0
+            for image in images:
                 if self._generations.get((target, provider)) is not generation:
                     return
-                delivered = await self._send(target, text)
-                if delivered is False:
-                    # Keep silent adoptions; incomplete events retry next check.
-                    await self._ack(target, provider, generation, acknowledged)
+                if await self._send(target, image) is False:
                     raise AihotError("No platform accepted the reset notification")
-                acknowledged.update({key: pending[key] for key in completed})
+                for key in ids[start : start + image.count]:
+                    acknowledged[key] = pending[key]
+                start += image.count
                 if not await self._ack(target, provider, generation, acknowledged):
                     return
-        await self._ack(target, provider, generation, acknowledged)
+            return
+
+        for text, completed in iter_reset_notifications(
+            snapshot,
+            provider=provider,
+            show_links=self._target_show_links(target),
+            max_chars=self._target_max_chars(target),
+        ):
+            if self._generations.get((target, provider)) is not generation:
+                return
+            if await self._send(target, text) is False:
+                await self._ack(target, provider, generation, acknowledged)
+                raise AihotError("No platform accepted the reset notification")
+            acknowledged.update({key: pending[key] for key in completed})
+            if not await self._ack(target, provider, generation, acknowledged):
+                return

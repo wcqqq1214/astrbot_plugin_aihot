@@ -140,8 +140,10 @@ def _append_daily_item(
     *,
     show_links: bool,
     summary_chars: int | None = None,
+    include_title: bool = True,
 ) -> None:
-    lines.append(f"- {_clip(item.get('title')) or '（无标题）'}")
+    if include_title:
+        lines.append(f"- {_clip(item.get('title')) or '（无标题）'}")
     if summary_chars:
         summary = _clip(item.get("summary"), summary_chars)
         if summary:
@@ -225,15 +227,18 @@ def format_items(
     return _finish(lines, omitted=len(items) - visible, show_links=show_links)
 
 
-def format_watch_alert(
-    matches: list[tuple[dict, list[str]]], *, show_links: bool = True
-) -> str:
-    """Render selected-changes radar matches into a concise alert message."""
+def iter_watch_notifications(
+    matches: list[tuple[dict, list[str]]], *, show_links: bool, max_chars: int
+) -> Iterator[tuple[str, int]]:
+    """Yield text pages and how many matching stories finish on each page."""
 
-    if not matches:
-        return "AI HOT：当前没有命中订阅规则的新动态。"
-    lines = ["【AI HOT 动态雷达：命中订阅】"]
+    header = "【AI HOT 动态雷达：命中订阅】\n"
+    footer = "\n\n" + (ATTR_TEXT if show_links else ATTR_TEXT_NO_LINK)
+    budget = max_chars - len(header) - len(footer)
+    body = ""
+    count = 0
     for i, (item, reasons) in enumerate(matches, 1):
+        lines = []
         lines.append(f"{i}. {_clip(item.get('title')) or '（无标题）'}")
         summary = _clip(item.get("summary"), 300)
         if summary:
@@ -257,8 +262,49 @@ def format_watch_alert(
         if meta:
             lines.append("   - " + "｜".join(meta))
         _append_links(lines, item, primary_label="详情", show_links=show_links)
-    lines.append("\n" + (ATTR_TEXT if show_links else ATTR_TEXT_NO_LINK))
-    return "\n".join(lines)
+        block = "\n".join(lines)
+        if body and len(body) + 1 + len(block) > budget:
+            yield header + body + footer, count
+            body, count = "", 0
+        parts = split_message(block, budget)
+        for part in parts[:-1]:
+            yield header + part + footer, 0
+        body += ("\n" if body else "") + parts[-1]
+        count += 1
+    if body:
+        yield header + body + footer, count
+
+
+def format_watch_alert(
+    matches: list[tuple[dict, list[str]]], *, show_links: bool = True
+) -> str:
+    """Format a complete watch alert for non-paginated callers."""
+    if not matches:
+        return "AI HOT：当前没有命中订阅规则的新动态。"
+    return "\n".join(
+        text
+        for text, _ in iter_watch_notifications(
+            matches, show_links=show_links, max_chars=MAX_MESSAGE_CHARS
+        )
+    )
+
+
+def format_links(entry: dict) -> str:
+    """Return clickable API links for a report, a hot topic or its coverage."""
+    title = (
+        entry.get("title")
+        or entry.get("headline")
+        or _dict(entry.get("lead")).get("title")
+    )
+    lines = [f"AI HOT · {_clip(title, 180) or '原刊'}"]
+    _append_links(
+        lines, entry, indent="", primary_keys=("story", "aihot"), primary_label="AIHOT"
+    )
+    for index, report in enumerate(_dicts(entry.get("reports"))[:MAX_STORY_REPORTS], 1):
+        if url := _link(report, "original", "aihot"):
+            source = _source_name(report) or report.get("title")
+            lines.append(f"{index}. {_clip(source, 80)}  {url}")
+    return "\n".join(lines) if len(lines) > 1 else "AI HOT：暂无可用链接。"
 
 
 def format_hot_topics(data: dict, *, show_links: bool = True) -> str:
@@ -276,7 +322,9 @@ def format_hot_topics(data: dict, *, show_links: bool = True) -> str:
         source = _source_name(topic)
         if source:
             meta.append(f"来源：{_clip(source, 200)}")
-        meta.append(f"报道 {topic.get('sourceCount', 0)} 篇")
+        meta.append(f"{topic.get('sourceCount', 0)} 个来源")
+        if topic.get("participantCount") is not None:
+            meta.append(f"{topic['participantCount']} 位参与者")
         meta.append(f"信号 {topic.get('signalCount', 0)}")
         lines.append("   - " + "｜".join(meta))
         _append_links(
@@ -288,9 +336,34 @@ def format_hot_topics(data: dict, *, show_links: bool = True) -> str:
         )
     if len(items) > visible:
         lines.append(f"…（榜单另有 {len(items) - visible} 条未显示）")
-    if any(_link(topic, "story") for topic in items[:visible]):
+    if any(topic.get("storyPublicId") for topic in items[:visible]):
         lines.append("\n发送 /aihot story <名次> 查看事件详情")
     return _finish(lines, show_links=show_links)
+
+
+def daily_sections(report: dict) -> tuple[dict, list[dict]]:
+    """Move a repeated lead out of the body, retaining its source and links."""
+    lead = _dict(report.get("lead"))
+    lead_item = {}
+    sections = []
+    for section in _dicts(report.get("sections")):
+        items = []
+        for item in _dicts(section.get("items")):
+            if (
+                not lead_item
+                and lead.get("title")
+                and item.get("title") == lead["title"]
+                and (
+                    not item.get("summary")
+                    or item["summary"] == lead.get("leadParagraph")
+                )
+            ):
+                lead_item = item
+            else:
+                items.append(item)
+        if items or not section.get("items"):
+            sections.append({**section, "items": items})
+    return lead_item, sections
 
 
 def format_daily(data: dict, *, show_links: bool = True) -> str:
@@ -308,7 +381,9 @@ def format_daily(data: dict, *, show_links: bool = True) -> str:
     if paragraph:
         lines.append(paragraph)
 
-    sections = _dicts(report.get("sections"))
+    lead_item, sections = daily_sections(report)
+    if lead_item:
+        _append_daily_item(lines, lead_item, show_links=show_links, include_title=False)
     section_visible = min(MAX_DAILY_SECTIONS, len(sections))
     omitted = max(0, len(sections) - section_visible)
     for section in sections[:section_visible]:
@@ -528,6 +603,7 @@ _RESET_ESTIMATE_BASIS_LABELS = {
     "source": "来源时间",
     "source_day": "来源日期推算",
     "history": "历史规律推算",
+    "assumed": "默认半日窗口",
 }
 _RESET_POST_TEXT_KEYS = ("fullText", "text", "fullOriginalText", "originalText")
 
@@ -564,6 +640,13 @@ def codex_reset_view(event: dict) -> dict:
     scope = presentation.get("scopeLabel") if presentation else event.get("scope")
     if presentation.get("scopeKnown") is False:
         scope = None
+    # Keep conditional scopes that the shorter audience wording would omit.
+    audience = ""
+    if scope and scope.isascii():
+        zh = _clip(presentation.get("audienceZh"))
+        names = scope.removeprefix("all ").removesuffix(" users").split(", ")
+        if zh.startswith(("所有", "全球")) or all(name in zh for name in names):
+            audience = zh
     schedule = event.get("schedule") or {}
     estimate = event.get("estimate") or {}
     confirmation_note = None
@@ -581,6 +664,7 @@ def codex_reset_view(event: dict) -> dict:
         "status": presentation.get("status") or event.get("status"),
         "title": _clip(event.get("title")),
         "scope": _clip(scope),
+        "audience": audience,
         "products": _clip(presentation.get("productsZh")),
         "reportedAt": presentation.get("reportedAt") or None,
         "schedule": (
@@ -622,7 +706,7 @@ def _append_reset_event(lines: list[str], view: dict, *, show_links: bool) -> No
     )
     status = _RESET_STATUS_LABELS.get(view["status"], "未知")
     lines.append(f"\n【{label}｜{status}】{view['title']}")
-    lines.append(f"适用范围：{view['scope'] or '未明确'}")
+    lines.append(f"适用范围：{view['audience'] or view['scope'] or '未明确'}")
     if view["products"]:
         lines.append(f"适用产品：{view['products']}")
     if view["reportedAt"]:
@@ -691,6 +775,21 @@ def format_codex_resets(
     return _finish(lines, omitted=len(events) - visible, show_links=show_links)
 
 
+def latest_resets(snapshots: dict[str, dict]) -> list[tuple[str, dict]]:
+    """List current rollouts and announcements first, then recent confirmations."""
+    latest = [
+        (provider, max(_dicts(data.get("events")), key=_reset_event_time, default={}))
+        for provider, data in snapshots.items()
+    ]
+
+    def priority(entry):
+        event = entry[1]
+        status = _dict(event.get("presentation")).get("status") or event.get("status")
+        return status in ("in_progress", "announced"), _reset_event_time(event)
+
+    return sorted(latest, key=priority, reverse=True)
+
+
 def format_all_latest_resets(
     snapshots: dict[str, dict],
     *,
@@ -700,23 +799,21 @@ def format_all_latest_resets(
     """Render a compact overview of the latest reset event per provider."""
 
     lines = ["AI HOT · 全平台最新重置状态（北京时间）"]
-    for provider, data in snapshots.items():
+    for provider, latest in latest_resets(snapshots):
         display_name, _, calendar_url = _reset_provider_meta(provider)
-        events = _dicts(data.get("events"))
         lines.append(f"\n【{display_name}】")
-        if not events:
+        if not latest:
             lines.append("暂无公开重置记录。")
             if show_links:
                 lines.append(f"日历：{calendar_url}")
             continue
-        latest = max(events, key=_reset_event_time)
         view = codex_reset_view(latest)
         label = view["label"] or _RESET_TYPE_LABELS.get(
             view["type"], _RESET_TYPE_LABELS["direct_reset"]
         )
         status = _RESET_STATUS_LABELS.get(view["status"], "未知")
         lines.append(f"{label}｜{status}：{view['title'] or '（无标题）'}")
-        lines.append(f"适用范围：{view['scope'] or '未明确'}")
+        lines.append(f"适用范围：{view['audience'] or view['scope'] or '未明确'}")
         if view["estimate"]:
             lines.append(f"预计生效：{_time_range(view['estimate'])}")
         elif view["schedule"]:
