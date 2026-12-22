@@ -1,6 +1,6 @@
 [project]
 name = "astrbot-plugin-aihot"
-version = "1.2.0"
+version = "1.2.1"
 description = "AstrBot plugin for AI HOT: news, hot topics, reports, watch alerts, and quota reset tracking"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
