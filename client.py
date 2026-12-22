@@ -11,12 +11,18 @@ import asyncio
 import re
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
 import httpx
+
+if __package__:
+    from .reset_sources import RESET_PROVIDERS, reset_event_time
+else:
+    from reset_sources import RESET_PROVIDERS, reset_event_time
 
 BASE_URL = "https://aihot.news"
 # Identify the integration politely; the API needs no key or actor ID.
@@ -25,26 +31,14 @@ USER_AGENT = (
     f"python-httpx/{httpx.__version__}"
 )
 
-# Server-side shared-cache defaults.  A response Cache-Control s-maxage wins
-# over these values for the URL that returned it.
-THROTTLE_SECONDS: dict[str, int] = {
+# Full calendars and /recent share the minimum read interval per URL.
+MIN_FRESHNESS_SECONDS = {info["path"]: 600 for info in RESET_PROVIDERS.values()}
+THROTTLE_SECONDS = {
     "/api/v1/items": 60,
     "/api/v1/hot-topics": 60,
     "/api/v1/selected/snapshot": 300,
     "/api/v1/selected/changes": 60,
-    "/api/v1/codex-resets": 600,
-    "/api/v1/claude-resets": 600,
-    "/api/v1/antigravity-resets": 600,
-    "/api/v1/grok-bot-resets": 600,
-}
-# Published per-client read limits.  The reset endpoints allow one read per
-# client every 10 minutes (the upstream collection cadence), so cached copies
-# are never revalidated sooner, whatever s-maxage says.
-MIN_FRESHNESS_SECONDS: dict[str, int] = {
-    "/api/v1/codex-resets": 600,
-    "/api/v1/claude-resets": 600,
-    "/api/v1/antigravity-resets": 600,
-    "/api/v1/grok-bot-resets": 600,
+    **MIN_FRESHNESS_SECONDS,
 }
 DEFAULT_THROTTLE_SECONDS = 30
 DEFAULT_STALE_IF_ERROR_SECONDS = 300
@@ -58,44 +52,11 @@ REQUEST_TIMEOUT = 15.0
 # query, so keep the bound small.
 MAX_CACHE_ENTRIES = 128
 
-RESET_PROVIDER_ORDER = ("codex", "claude", "antigravity", "grok")
-RESET_PROVIDERS: dict[str, dict[str, str]] = {
-    "codex": {
-        "name": "Codex",
-        "source": "Tibo / Andrew",
-        "path": "/api/v1/codex-resets",
-        "recent_path": "/api/v1/codex-resets/recent",
-        "calendar_url": "https://aihot.news/codex-reset",
-    },
-    "claude": {
-        "name": "Claude",
-        "source": "ClaudeDevs / Lydia",
-        "path": "/api/v1/claude-resets",
-        "recent_path": "/api/v1/claude-resets/recent",
-        "calendar_url": "https://aihot.news/claude-reset",
-    },
-    "antigravity": {
-        "name": "Antigravity",
-        "source": "Varun",
-        "path": "/api/v1/antigravity-resets",
-        "recent_path": "/api/v1/antigravity-resets/recent",
-        "calendar_url": "https://aihot.news/antigravity-reset",
-    },
-    "grok": {
-        "name": "Grok Bot",
-        "source": "@bot",
-        "path": "/api/v1/grok-bot-resets",
-        "recent_path": "/api/v1/grok-bot-resets/recent",
-        "calendar_url": "https://aihot.news/grok-bot-reset",
-    },
-}
-RESET_PROVIDER_ALIASES: dict[str, str] = {
-    "codex": "codex",
-    "claude": "claude",
-    "antigravity": "antigravity",
+RESET_PROVIDER_ORDER = tuple(RESET_PROVIDERS)
+RESET_PROVIDER_ALIASES = {
+    **{key: key for key in RESET_PROVIDERS},
     "ag": "antigravity",
     "agy": "antigravity",
-    "grok": "grok",
     "grok-bot": "grok",
     "grok_bot": "grok",
     "grokbot": "grok",
@@ -107,7 +68,7 @@ def normalize_reset_provider(raw: str) -> str:
 
     key = RESET_PROVIDER_ALIASES.get(str(raw or "").strip().lower())
     if key is None:
-        raise ValueError("不支持的重置源，可选：codex、claude、antigravity、grok")
+        raise ValueError(f"不支持的重置源，可选：{'、'.join(RESET_PROVIDER_ORDER)}")
     return key
 
 
@@ -264,7 +225,7 @@ def _validate_reset_snapshot(data: dict) -> dict:
         )
         or len({event["id"] for event in events}) != len(events)
     ):
-        raise AihotDataError("AI HOT returned an invalid Codex reset snapshot")
+        raise AihotDataError("AI HOT returned an invalid reset snapshot")
     return data
 
 
@@ -329,6 +290,7 @@ class AihotClient:
         # Monotonic deadline of the latest server back-pressure signal.
         self._backoff_until = 0.0
         self._backoff_status = 0
+        self._retry_lock = asyncio.Lock()
         # A test seam that also makes all sleeps easy to audit.
         self._sleep: Callable[[float], Awaitable[None]] = sleep or asyncio.sleep
 
@@ -349,6 +311,7 @@ class AihotClient:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._inflight.clear()
+        self._cache.clear()
         await self._http.aclose()
 
     @staticmethod
@@ -412,6 +375,11 @@ class AihotClient:
             "stale_if_error": stale,
             "etag": etag,
         }
+        if path == "/api/v1/items":
+            params = response.request.url.params
+            if "cursor" not in params:
+                self._cache[url]["filters"] = params.remove("limit")
+                self._cache[url]["limit"] = int(params["limit"])
         self._evict_cache()
 
     def _evict_cache(self) -> None:
@@ -495,13 +463,23 @@ class AihotClient:
 
         waited_until = 0.0
         while True:
-            if self._backoff_until > waited_until and self.backoff_remaining():
-                stale = self._stale_result(path, cached, "shared backoff")
-                if stale is not None:
-                    return stale
-                raise AihotAPIError(self._backoff_status, "backoff")
             try:
-                response = await self._http.get(url, headers=headers)
+                # The previous retry may have extended the backoff while we queued.
+                async with (
+                    self._retry_lock if retry_429 or retry_5xx else nullcontext()
+                ):
+                    if self._backoff_until > waited_until and (
+                        remaining := self.backoff_remaining()
+                    ):
+                        if waited_until and self._backoff_status in (429, 503):
+                            waited_until = self._backoff_until
+                            await self._sleep(remaining)
+                            continue
+                        stale = self._stale_result(path, cached, "shared backoff")
+                        if stale is not None:
+                            return stale
+                        raise AihotAPIError(self._backoff_status, "backoff")
+                    response = await self._http.get(url, headers=headers)
             except httpx.HTTPError as exc:
                 retry_5xx += 1
                 if retry_5xx > MAX_5XX_RETRIES:
@@ -608,8 +586,9 @@ class AihotClient:
         q: str | None = None,
         limit: int = 50,
         cursor: str | None = None,
+        items_only: bool = False,
     ) -> dict:
-        """List recent items (selected set or the last-7-day public pool)."""
+        """List recent items, optionally omitting pagination for a chat reply."""
 
         if mode not in VALID_MODES:
             raise ValueError(f"mode 仅支持：{', '.join(VALID_MODES)}")
@@ -636,7 +615,26 @@ class AihotClient:
             params["q"] = q.strip()
         if cursor:
             params["cursor"] = cursor
-        return await self._get("/api/v1/items", params=params)
+        if items_only and not cursor:
+            # A larger first page can supply the visible rows, but its cursor
+            # would skip the rest of that page if handed to a paging client.
+            filters = httpx.QueryParams(params).remove("limit")
+            now = time.monotonic()
+            cached = max(
+                (
+                    entry
+                    for entry in self._cache.values()
+                    if entry.get("filters") == filters
+                    and entry["limit"] >= limit
+                    and self._can_use_cache(entry, now)
+                ),
+                key=lambda entry: entry["at"],
+                default=None,
+            )
+            if cached:
+                return {"items": cached["data"]["items"][:limit]}
+        data = await self._get("/api/v1/items", params=params)
+        return {"items": data["items"]} if items_only else data
 
     # ------------------------------------------------------- selected stream
 
@@ -715,8 +713,26 @@ class AihotClient:
         if key == "codex":
             return await self.get_recent_codex_resets()
         return _validate_reset_snapshot(
-            await self._get(RESET_PROVIDERS[key]["recent_path"])
+            await self._get(RESET_PROVIDERS[key]["path"] + "/recent")
         )
+
+    async def get_latest_resets(self, provider: str = "codex") -> dict:
+        """Find a snapshot that covers the latest event, reusing monitor reads."""
+        key = normalize_reset_provider(provider)
+        url = str(self._http.build_request("GET", RESET_PROVIDERS[key]["path"]).url)
+        full = self._cache.get(url)
+        window = self._cache.get(url + "/recent")
+        # Revalidate the last useful calendar directly on quiet sources.
+        if full and (not window or full["at"] >= window["at"]):
+            return await self.get_resets(key)
+
+        recent = await self.get_recent_resets(key)
+        # /recent is ordered by edits. A correction to an old event alone
+        # cannot tell us which reset happened most recently.
+        since = datetime.fromisoformat(recent["historyFrom"])
+        if any(reset_event_time(event) >= since for event in recent["events"]):
+            return recent
+        return await self.get_resets(key)
 
     # ----------------------------------------------------------------- stories
 

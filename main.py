@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import math
 import re
 import shlex
@@ -329,7 +330,7 @@ def _help_text(show_links: bool = True, card_render: bool = False) -> str:
         "分类可选模型、产品、产业、论文、技巧、观点\n"
         "/aihot hot 热点榜\n"
         "/aihot story <名次|事件 ID|链接> 事件详情\n"
-        "/aihot reset [codex|claude|antigravity|grok|all] 重置状态\n"
+        f"/aihot reset [{'|'.join(RESET_PROVIDER_ORDER)}|all] 重置状态\n"
         "\n【报告与索引】\n"
         "/aihot daily [YYYY-MM-DD] 日报\n"
         "/aihot weekly [YYYY-Www] 周报\n"
@@ -387,8 +388,10 @@ class AihotPlugin(Star):
         if not 1 <= minutes <= _MAX_WINDOW_MINUTES:
             raise ValueError("时间窗口需在 1m 到 7d 之间，例如 30m、5h、3d")
         api_window = "24h" if minutes <= _DAY_MINUTES else "7d"
+        filters["items_only"] = True
         if minutes in (_DAY_MINUTES, _MAX_WINDOW_MINUTES):
-            return await self._client.get_items(window=api_window, **filters)
+            data = await self._client.get_items(window=api_window, **filters)
+            return {"items": data["items"], "site_timeline": True}
 
         # Published order makes one page sufficient for the requested limit.
         data = await self._client.get_items(
@@ -447,7 +450,7 @@ class AihotPlugin(Star):
         async def fetch():
             nonlocal topics
             data = await self._client.get_hot_topics()
-            topics = data["items"][:HOT_BOARD_SIZE]
+            topics = data["items"]
             return data
 
         result = await self._run(
@@ -458,10 +461,7 @@ class AihotPlugin(Star):
         )
         reader = _reader_key(event)
         if reader is not None and topics is not None:
-            self._hot_boards[reader] = (self._clock() + HOT_BOARD_TTL_SECONDS, topics)
-            self._hot_boards.move_to_end(reader)
-            if len(self._hot_boards) > MAX_CARD_REPLIES:
-                self._hot_boards.popitem(last=False)
+            self._remember_hot_board(reader, topics)
         return result
 
     @_aihot_group.command("daily")
@@ -547,16 +547,35 @@ class AihotPlugin(Star):
         }[kind]
         return await (by_issue(issue) if issue else current())
 
-    async def _ranked_topic(self, event: AstrMessageEvent, rank: int) -> dict:
+    def _remember_hot_board(
+        self, key: tuple[str, str | None], topics: list[dict]
+    ) -> None:
+        self._hot_boards[key] = (
+            self._clock() + HOT_BOARD_TTL_SECONDS,
+            {topic["rank"]: topic for topic in topics[:HOT_BOARD_SIZE]},
+        )
+        self._hot_boards.move_to_end(key)
+        if len(self._hot_boards) > MAX_CARD_REPLIES:
+            self._hot_boards.popitem(last=False)
+
+    def _recent_hot_board(self, event: AstrMessageEvent) -> dict[int, dict] | None:
+        """Use the last board the reader saw, including a delivered session push."""
         reader = _reader_key(event)
+        if reader is None:
+            return None
         board = self._hot_boards.get(reader)
-        if board and self._clock() < board[0]:
-            topics = board[1]
-        else:
-            topics = (await self._client.get_hot_topics())["items"]
-        for topic in topics:
-            if topic["rank"] == rank:
-                return topic
+        pushed = self._hot_boards.get((reader[0], None))
+        if pushed and (not board or pushed[0] > board[0]):
+            board = pushed
+        return board[1] if board and self._clock() < board[0] else None
+
+    async def _ranked_topic(self, event: AstrMessageEvent, rank: int) -> dict:
+        board = self._recent_hot_board(event)
+        if board is None:
+            data = await self._client.get_hot_topics()
+            board = {topic["rank"]: topic for topic in data["items"]}
+        if rank in board:
+            return board[rank]
         raise ValueError(f"热点榜当前没有第 {rank} 名")
 
     @_aihot_group.command("link")
@@ -592,6 +611,14 @@ class AihotPlugin(Star):
                 plain=True,
             )
 
+        rank = int(kind) if kind.isdecimal() and not issue else 0
+        if 1 <= rank <= HOT_BOARD_SIZE:
+            board = self._recent_hot_board(event)
+            if board and rank in board:
+                return await self._text_reply(
+                    event, format_links(board[rank]), plain=True
+                )
+
         async def fetch():
             if kind in ("daily", "weekly", "monthly"):
                 return (await self._report(kind, issue))["report"]
@@ -600,8 +627,8 @@ class AihotPlugin(Star):
                     await self._resolve_story_id(event, issue)
                 )
                 return data["story"]
-            if kind.isdecimal() and 1 <= int(kind) <= HOT_BOARD_SIZE and not issue:
-                return await self._ranked_topic(event, int(kind))
+            if 1 <= rank <= HOT_BOARD_SIZE:
+                return await self._ranked_topic(event, rank)
             raise ValueError(
                 "请使用 /aihot link 1 或 /aihot link daily [日期]。更多用法见 /aihot help。"
             )
@@ -887,7 +914,10 @@ class AihotPlugin(Star):
 
             async def fetch_all():
                 results = await asyncio.gather(
-                    *(self._client.get_resets(name) for name in RESET_PROVIDER_ORDER),
+                    *(
+                        self._client.get_latest_resets(name)
+                        for name in RESET_PROVIDER_ORDER
+                    ),
                     return_exceptions=True,
                 )
                 snapshots: dict[str, dict] = {}
@@ -920,7 +950,7 @@ class AihotPlugin(Star):
         async def fetch_one():
             key = normalize_reset_provider(raw)
             state["provider"] = key
-            return await self._client.get_resets(key)
+            return await self._client.get_latest_resets(key)
 
         return await self._run(
             event,
@@ -945,7 +975,7 @@ class AihotPlugin(Star):
             if action not in ("on", "off", "clear"):
                 return event.plain_result(
                     "用法：/aihot resetwatch on [源...|all] / off [源...|all] / status / clear all"
-                    "（源可选：codex、claude、antigravity、grok）"
+                    f"（源可选：{'、'.join(RESET_PROVIDER_ORDER)}）"
                 )
             if action == "clear":
                 await self._reset_monitor.disable()
@@ -1046,6 +1076,11 @@ class AihotPlugin(Star):
             if not target:
                 return event.plain_result("操作失败：当前会话没有可保存的目标。")
             if action == "off":
+                if rules:
+                    return event.plain_result(
+                        f"移除指定规则请用 /aihot watch remove {rules}。"
+                        "关闭本会话全部规则请用 /aihot watch off。"
+                    )
                 if not await self._watch_monitor.disable(target):
                     return event.plain_result("本会话未订阅 AI HOT 动态雷达。")
                 return event.plain_result("已关闭本会话的 AI HOT 动态雷达。")
@@ -1170,6 +1205,7 @@ class AihotPlugin(Star):
         self.config = config if config is not None else AstrBotConfig()
         self._client = AihotClient(logger=self.logger)
         self._render_slots = asyncio.Semaphore(3)
+        self._rendering: dict[str, asyncio.Task[list[RenderedPage]]] = {}
         self._reset_monitor = self._make_reset_monitor()
         self._watch_monitor = self._make_watch_monitor()
         self._push_targets: list[str] = []
@@ -1182,9 +1218,9 @@ class AihotPlugin(Star):
         self._sleep = asyncio.sleep
         self._clock = time.monotonic
         self._last_query_at: dict[tuple[str, str], float] = {}
-        self._hot_boards: OrderedDict[tuple[str, str], tuple[float, list[dict]]] = (
-            OrderedDict()
-        )
+        self._hot_boards: OrderedDict[
+            tuple[str, str | None], tuple[float, dict[int, dict]]
+        ] = OrderedDict()
         self._card_links: OrderedDict[tuple[str, str, str], list[str]] = OrderedDict()
 
     async def initialize(self) -> None:
@@ -1238,6 +1274,11 @@ class AihotPlugin(Star):
                     )
         self._card_links.clear()
         self._hot_boards.clear()
+        renders = list(self._rendering.values())
+        for task in renders:
+            task.cancel()
+        if renders:
+            await asyncio.gather(*renders, return_exceptions=True)
         await self._client.close()
 
     def _make_reset_monitor(self) -> ResetMonitor:
@@ -1390,6 +1431,7 @@ class AihotPlugin(Star):
             lambda links: self._format_push_text(
                 daily, is_today, hot, show_links=links
             ),
+            hot=hot,
         )
 
     async def _run_weekly_push(self) -> None:
@@ -1450,7 +1492,9 @@ class AihotPlugin(Star):
             ),
         )
 
-    async def _send_report(self, schedule: str, cards: list[dict], format_text) -> None:
+    async def _send_report(
+        self, schedule: str, cards: list[dict], format_text, *, hot: dict | None = None
+    ) -> None:
         """Share rendered pages and retry only the undelivered tail per session."""
         targets = {
             target: self._show_links_for_target(target)
@@ -1510,6 +1554,10 @@ class AihotPlugin(Star):
                     if not attempt and len(pages) > 1:
                         retry[target] = pages[index:]
                     break
+                else:
+                    # The hot board is always last, including on a partial retry.
+                    if hot:
+                        self._remember_hot_board((target, None), hot["items"])
             if not retry:
                 return
             pending = retry
@@ -1588,7 +1636,15 @@ class AihotPlugin(Star):
         return bool(self.config.get("card_render", False))
 
     async def _render_cards(self, card: dict) -> list[RenderedPage]:
-        return await self._render_pages(card_pages(card))
+        # Share only identical in-flight cards, including the link visibility
+        # and displayed time. AstrBot owns the resulting temporary files.
+        key = json.dumps(card, ensure_ascii=False, sort_keys=True)
+        task = self._rendering.get(key)
+        if task is None:
+            task = asyncio.create_task(self._render_pages(card_pages(card)))
+            self._rendering[key] = task
+            task.add_done_callback(lambda _: self._rendering.pop(key, None))
+        return await asyncio.shield(task)
 
     async def _render_pages(self, pages: list[dict]) -> list[RenderedPage]:
         """Render pages in parallel, retaining order and whole-set text fallback."""

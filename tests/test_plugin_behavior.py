@@ -377,9 +377,10 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         text = await plugin._aihot_items(event, "论文 5h 3")
         self.assertIn("论文｜5h", text)
         self.assertIn("Recent", text)
+        self.assertIn("收录于", text)
         self.assertNotIn("Older", text)
         plugin._client.get_items.assert_awaited_once_with(
-            limit=3, category="paper", window="24h", by="published"
+            limit=3, category="paper", window="24h", by="published", items_only=True
         )
         self.assertIn("Older", await plugin._aihot_items(event, "8h 3 论文"))
         text = await plugin._aihot_search(event, "5h Claude Code")
@@ -388,7 +389,12 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Recent", text)
         self.assertNotIn("Older", text)
         plugin._client.get_items.assert_awaited_with(
-            limit=10, mode="all", q="Claude Code", window="24h", by="published"
+            limit=10,
+            mode="all",
+            q="Claude Code",
+            window="24h",
+            by="published",
+            items_only=True,
         )
 
     async def test_invalid_windows_are_rejected_before_fetching(self):
@@ -469,7 +475,8 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
 
         from astrbot.api.event import MessageEventResult
 
-        plugin = self._push_plugin(config={"user_cooldown_seconds": 0})
+        plugin = self._push_plugin()
+        plugin._clock = lambda: 100.0
         self.addAsyncCleanup(plugin._client.close)
         event = SimpleNamespace(
             unified_msg_origin="tg:Group:1",
@@ -487,6 +494,9 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         plugin._client.get_hot_topics.return_value = {
             "items": [{"rank": 1, "storyPublicId": "next"}]
         }
+        link = await plugin._aihot_link(event, "1")
+        self.assertIn("https://news/first", link.get_plain_text())
+        plugin._clock = lambda: 106.0
         await plugin._aihot_story(event, "1")
         plugin._client.get_story.assert_awaited_with("first")
         link = await plugin._aihot_link(event, "1")
@@ -495,6 +505,17 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         event.get_sender_id = lambda: "other"
         await plugin._aihot_story(event, "1")
         plugin._client.get_story.assert_awaited_with("next")
+
+        # The same push reaches one chat but fails in another.
+        plugin._push_targets = [event.unified_msg_origin, "tg:Group:2"]
+        plugin._send_notification = AsyncMock(side_effect=[True, False])
+        plugin._fetch_push_data = AsyncMock(
+            return_value=(None, False, {"items": [first]})
+        )
+        await plugin._run_push()
+        self.assertEqual(await plugin._resolve_story_id(event, "1"), "first")
+        event.unified_msg_origin = "tg:Group:2"
+        self.assertEqual(await plugin._resolve_story_id(event, "1"), "next")
 
     async def test_feed_links_follow_the_readers_card_across_pages(self):
         from types import SimpleNamespace
@@ -1487,7 +1508,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
         from astrbot_plugin_aihot.main import AihotPlugin, _help_text
 
         plugin = AihotPlugin(SimpleNamespace(), {})
-        plugin._client.get_codex_resets = AsyncMock(return_value=self.payload)
+        plugin._client.get_latest_resets = AsyncMock(return_value=self.payload)
         event = SimpleNamespace(plain_result=lambda text: text)
         try:
             self.assertIn("Codex 最新重置", await plugin._aihot_reset(event))
@@ -1669,6 +1690,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 ],
             }
         )
+        plugin._client.get_latest_resets = plugin._client.get_resets
         plugin._client.get_codex_resets = AsyncMock(
             return_value={
                 "schemaVersion": 1,
@@ -1695,9 +1717,10 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
             qq_text = await plugin._aihot_items(qq_event, "论文 24h 5")
             self.assertNotIn("https://", qq_text)
             self.assertIn("论文｜24h", qq_text)
+            self.assertIn("官网时间线", qq_text)
             self.assertEqual(
                 plugin._client.get_items.call_args.kwargs,
-                {"limit": 5, "category": "paper", "window": "24h"},
+                {"limit": 5, "category": "paper", "window": "24h", "items_only": True},
             )
             tg_text = await plugin._aihot_items(tg_event, "模型")
             self.assertIn("https://aihot.news/items/1", tg_text)
@@ -1747,6 +1770,7 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("【Claude】", all_reply)
             self.assertIn("【Antigravity】", all_reply)
             self.assertIn("【Grok Bot】", all_reply)
+            self.assertIn("【MiniMax】", all_reply)
             self.assertIn("参数有误", await plugin._aihot_reset(tg_event, "bad"))
 
             plugin.kv = {}
@@ -1771,11 +1795,12 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 plain_result=lambda text: text,
             )
             on_reply = await plugin._aihot_resetwatch(
-                watch_event, "on claude antigravity"
+                watch_event, "on claude antigravity minimax"
             )
             self.assertIn("Claude、Antigravity", on_reply)
             status_reply = await plugin._aihot_resetwatch(watch_event, "status")
             self.assertIn("Claude、Antigravity", status_reply)
+            self.assertIn("MiniMax", status_reply)
             refused = await plugin._aihot_resetwatch(watch_event, "clear claude")
             self.assertIn("clear all", refused)
             off_reply = await plugin._aihot_resetwatch(watch_event, "off claude")
@@ -2128,6 +2153,10 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("论文", watch_status)
             refused = await plugin._aihot_watch(_Event("tg:Group:1"), "clear all 论文")
             self.assertIn("clear all", refused)
+            refused = await plugin._aihot_watch(
+                _Event("tg:Group:1"), 'off "Claude Code"'
+            )
+            self.assertIn('watch remove "Claude Code"', refused)
             removed = await plugin._aihot_watch(
                 _Event("tg:Group:1"), 'remove "Claude Code"'
             )

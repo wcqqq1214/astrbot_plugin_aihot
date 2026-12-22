@@ -95,6 +95,32 @@ class AihotClientBehaviorTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await api.close()
 
+    async def test_shorter_replies_reuse_only_matching_fresh_first_pages(self):
+        def handler(request):
+            self.calls += 1
+            params = request.url.params
+            return httpx.Response(
+                200,
+                json={
+                    "items": list(range(int(params["limit"]))),
+                    "page": {"nextCursor": params["limit"]},
+                },
+            )
+
+        api = await self._client(handler)
+        self.addAsyncCleanup(api.close)
+        await api.get_items(limit=10)
+        self.assertEqual(
+            await api.get_items(limit=3, items_only=True), {"items": [0, 1, 2]}
+        )
+        self.assertEqual(self.calls, 1)
+        page = await api.get_items(limit=3)
+        self.assertEqual(page["page"]["nextCursor"], "3")
+        await api.get_items(limit=3, by="published", items_only=True)
+        self._age_cache(api, 61)
+        await api.get_items(limit=1, items_only=True)
+        self.assertEqual(self.calls, 4)
+
     async def test_search_pressure_cannot_evict_reset_read_limits(self):
         paths = []
 
@@ -372,6 +398,26 @@ class AihotClientBehaviorTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await api.close()
 
+    async def test_distinct_rate_limited_requests_do_not_retry_in_parallel(self):
+        seen = set()
+        retrying = False
+
+        async def handler(request):
+            nonlocal retrying
+            if request.url not in seen:
+                seen.add(request.url)
+                await asyncio.sleep(0)
+                return httpx.Response(429, headers={"Retry-After": "0"})
+            self.assertFalse(retrying)
+            retrying = True
+            await asyncio.sleep(0)
+            retrying = False
+            return httpx.Response(200, json={"items": []})
+
+        api = await self._client(handler)
+        self.addAsyncCleanup(api.close)
+        await asyncio.gather(api.get_hot_topics(), api.get_items())
+
     async def test_retry_after_http_date_is_honored_for_503(self) -> None:
         retry_at = datetime.now(UTC) + timedelta(seconds=20)
 
@@ -544,6 +590,49 @@ class AihotClientBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, 1)
         self.assertEqual(self.sleeps, [])
 
+    async def test_latest_reset_distinguishes_recent_edits_from_recent_events(self):
+        paths = []
+
+        def handler(request):
+            path = request.url.path
+            paths.append(path)
+            date = "2026-12-19"
+            if "claude" in path:
+                date = "2026-10-01" if path.endswith("/recent") else "2026-12-01"
+            event = {
+                "id": "reset",
+                "type": "direct_reset",
+                "status": "confirmed",
+                "posts": [],
+                "occurredOn": date,
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "schemaVersion": 1,
+                    "historyFrom": "2026-12-15T00:00:00+08:00",
+                    "events": [event],
+                },
+            )
+
+        api = await self._client(handler)
+        self.addAsyncCleanup(api.close)
+        await api.get_recent_resets("minimax")
+        await api.get_latest_resets("minimax")
+        result = await api.get_latest_resets("claude")
+        self.assertEqual(result["events"][0]["occurredOn"], "2026-12-01")
+        self._age_cache(api, 601)
+        await api.get_latest_resets("claude")
+        self.assertEqual(
+            paths,
+            [
+                "/api/v1/minimax-resets/recent",
+                "/api/v1/claude-resets/recent",
+                "/api/v1/claude-resets",
+                "/api/v1/claude-resets",
+            ],
+        )
+
     async def test_multi_provider_resets_route_validate_and_enforce_freshness(
         self,
     ) -> None:
@@ -573,6 +662,7 @@ class AihotClientBehaviorTests(unittest.IsolatedAsyncioTestCase):
                     "/api/v1/grok-bot-resets",
                     "/api/v1/grok-bot-resets/recent",
                 ),
+                ("minimax", "/api/v1/minimax-resets", "/api/v1/minimax-resets/recent"),
             ):
                 await api.get_resets(alias)
                 await api.get_resets(alias)
@@ -580,7 +670,7 @@ class AihotClientBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 await api.get_recent_resets(alias)
                 self.assertIn(expected_path, paths)
                 self.assertIn(expected_recent, paths)
-            self.assertEqual(len(paths), 8)
+            self.assertEqual(len(paths), 10)
             with self.assertRaises(ValueError):
                 await api.get_resets("unknown")
         finally:

@@ -98,8 +98,11 @@ def card_pages(card: dict) -> list[dict]:
         for index, item in enumerate(section["items"] or [None]):
             cost = _rows(section["summary"]) if not index else 0
             if item:
-                cost += 3 + _rows(item["title"], 22) + _rows(item.get("desc", ""))
-                if item.get("pill"):
+                desc_rows = _rows(item.get("desc", ""))
+                if card.get("feed") == "search":
+                    desc_rows = min(3, desc_rows)
+                cost += 3 + _rows(item["title"], 22) + desc_rows
+                if item.get("pill") and not card.get("feed"):
                     cost += max(1, _rows(item["pill"], 20)) + 0.5
                 for _, value in item.get("facts", []):
                     cost += _rows(value, 16) + 0.3
@@ -366,7 +369,7 @@ def _format_reset_card_item(
     status = view["status"]
     label = view["label"] or fmt._RESET_TYPE_LABELS.get(view["type"], "重置")
     status_label = fmt._RESET_STATUS_LABELS.get(status, "未知")
-    display_name = fmt.RESET_PROVIDER_META[provider][0]
+    display_name = fmt.RESET_PROVIDERS[provider]["name"]
     title = (view["title"] or label).removeprefix(display_name + " ")
     scope = view["audience"] or view["scope"]
     item = {
@@ -440,7 +443,7 @@ def build_reset_card(
     display_name, source_label, _ = fmt._reset_provider_meta(provider)
     events = fmt._dicts(data.get("events"))
     if latest_only and events:
-        events = [max(events, key=fmt._reset_event_time)]
+        events = [max(events, key=fmt.reset_event_time)]
     card_items = [_format_reset_card_item(event, provider) for event in events]
     badge = "重置监控：新增或更新" if notification else f"{source_label} · 额度重置"
     title = f"{display_name} 最新重置" if latest_only else f"{display_name} 重置记录"
@@ -470,7 +473,7 @@ def build_all_resets_card(
         else:
             card_items.append(
                 {
-                    "provider": fmt.RESET_PROVIDER_META[provider][0],
+                    "provider": fmt.RESET_PROVIDERS[provider]["name"],
                     "icon": _ICONS[provider],
                     "pill": "暂无记录",
                     "tone": "slate",
@@ -479,7 +482,7 @@ def build_all_resets_card(
             )
     notice = ""
     if failed:
-        names = "、".join(fmt.RESET_PROVIDER_META.get(p, (p, ""))[0] for p in failed)
+        names = "、".join(fmt.RESET_PROVIDERS[p]["name"] for p in failed)
         notice = f"部分重置源暂时查询失败：{names}"
     sections = [{"title": "", "summary": "", "items": card_items}] if card_items else []
     return _base_card(
@@ -492,38 +495,47 @@ def build_all_resets_card(
     )
 
 
-def _feed_item(
-    item: dict, pill: str, hits: list[str], *, include_category: bool = False
-) -> dict:
-    meta = _item_meta(item, include_category=include_category)
+def _feed_item(item: dict, pill: str, hits: list[str], *, query: bool = False) -> dict:
     title = fmt._clip(item.get("title"), 180) or "（无标题）"
-    desc = fmt._clip(item.get("summary"), 300)
+    desc = fmt._clip(item.get("summary"))
+    if query and _rows(title, 23) > 1:
+        # Prefer a clause boundary when both sides fit on a line.
+        for separator in ("，", "："):
+            left, _, right = title.partition(separator)
+            if (
+                min(len(left), len(right)) >= 6
+                and _rows(left, 22) == _rows(right, 22) == 1
+            ):
+                title = left + separator + "\n" + right
+                break
+
     pattern = (
         re.compile("(" + "|".join(map(re.escape, hits)) + ")", re.IGNORECASE)
         if hits
         else None
     )
-    relative = ""
-    if published := item.get("publishedAt"):
-        stamp = datetime.fromisoformat(published)
-        minutes = int((datetime.now(UTC) - stamp).total_seconds() // 60)
-        if 0 <= minutes < 60:
-            relative = f"{minutes} 分钟前" if minutes else "刚刚"
-        elif minutes >= 60:
-            relative = (
-                f"{minutes // 60} 小时前"
-                if minutes < 1440
-                else f"{minutes // 1440} 天前"
-            )
+    # Highlight one occurrence per search result and all radar matches.
+    maxsplit = 1 if query else 0
+    title_parts = pattern.split(title, maxsplit=maxsplit) if pattern else [title]
+    if query and len(title_parts) > 1:
+        pattern = None
+    if (
+        query
+        and pattern
+        and (hit := pattern.search(desc))
+        and _rows(desc[: hit.end()]) > 2
+    ):
+        start = max(desc.rfind("。", 0, hit.start()) + 1, hit.start() - 24)
+        if start:
+            desc = "…" + desc[start:].lstrip()
+    desc = fmt._clip(desc, 300)
     return {
         "pill": pill,
         "tone": item.get("category") or "blue",
         "title": title,
         "desc": desc,
-        "title_parts": pattern.split(title) if pattern else [title],
-        "desc_parts": pattern.split(desc) if pattern else [desc],
-        "relative": relative,
-        "meta": meta,
+        "title_parts": title_parts,
+        "desc_parts": pattern.split(desc, maxsplit=maxsplit) if pattern else [desc],
     }
 
 
@@ -544,11 +556,19 @@ def build_items_card(
     rows = []
     for number, item in enumerate(items, 1):
         label = fmt.CATEGORY_LABELS.get(item.get("category"), "动态")
-        row = _feed_item(item, label, hits)
+        row = _feed_item(item, label, hits, query=True)
         row["number"] = number
+        row["source"] = _source_label(fmt._source_name(item))
+        if published := item.get("publishedAt"):
+            prefix = "发布 " if data.get("site_timeline") else ""
+            row["time"] = prefix + _short_time(published)
+        elif discovered := item.get("discoveredAt"):
+            row["time"] = "收录 " + _short_time(discovered)
         rows.append(row)
     unit = {"m": "分钟", "h": "小时", "d": "天"}[window[-1]]
     period = f"近 {window[:-1]} {unit}"
+    if data.get("site_timeline"):
+        period = "官网时间线 · " + period
     title = (
         f"搜索「{keyword}」"
         if keyword
@@ -588,9 +608,20 @@ def build_watch_alert_card(
         if hits:
             labels.append("关键词 · " + "、".join(hits))
         pill = "　".join(labels) or "命中：" + "、".join(reasons)
-        card_items.append(
-            _feed_item(item, pill, hits, include_category=not category_hit)
-        )
+        row = _feed_item(item, pill, hits)
+        row["meta"] = _item_meta(item, include_category=not category_hit)
+        if published := item.get("publishedAt"):
+            stamp = datetime.fromisoformat(published)
+            minutes = int((datetime.now(UTC) - stamp).total_seconds() // 60)
+            if 0 <= minutes < 60:
+                row["time"] = f"{minutes} 分钟前" if minutes else "刚刚"
+            elif minutes >= 60:
+                row["time"] = (
+                    f"{minutes // 60} 小时前"
+                    if minutes < 1440
+                    else f"{minutes // 1440} 天前"
+                )
+        card_items.append(row)
     sections = [{"title": "", "summary": "", "items": card_items}] if card_items else []
     return _base_card(
         layout="watch",

@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
+
+if __package__:
+    from .reset_sources import RESET_PROVIDERS, reset_event_time
+else:
+    from reset_sources import RESET_PROVIDERS, reset_event_time
 
 ATTR_TEXT = "数据来源：AI HOT（https://aihot.news/）"
 # Attribution without a URL, for platforms that reject unregistered links.
@@ -32,17 +37,11 @@ CATEGORY_LABELS = {
     "opinion": "观点",
 }
 _STATUS_LABELS = {"active": "进行中", "settled": "已完结"}
-# (display_name, source_label, calendar_url) kept standalone without client.py imports.
-RESET_PROVIDER_META: dict[str, tuple[str, str, str]] = {
-    "codex": ("Codex", "Tibo / Andrew", "https://aihot.news/codex-reset"),
-    "claude": ("Claude", "ClaudeDevs / Lydia", "https://aihot.news/claude-reset"),
-    "antigravity": ("Antigravity", "Varun", "https://aihot.news/antigravity-reset"),
-    "grok": ("Grok Bot", "@bot", "https://aihot.news/grok-bot-reset"),
-}
 
 
 def _reset_provider_meta(provider: str) -> tuple[str, str, str]:
-    return RESET_PROVIDER_META.get(provider, RESET_PROVIDER_META["codex"])
+    info = RESET_PROVIDERS.get(provider, RESET_PROVIDERS["codex"])
+    return info["name"], info["source"], info["calendar_url"]
 
 
 def split_message(text: str, max_chars: int) -> list[str]:
@@ -206,7 +205,7 @@ def format_items(
         limit = 10
     limit = min(limit, MAX_ITEMS_PER_REPLY)
     visible = min(limit, len(items))
-    lines = [title]
+    lines = [title + " · 官网时间线" if data.get("site_timeline") else title]
     for i, item in enumerate(items[:visible], 1):
         lines.append(f"{i}. {_clip(item.get('title')) or '（无标题）'}")
         summary = _clip(item.get("summary"))
@@ -219,6 +218,10 @@ def format_items(
         category = item.get("category")
         if category:
             meta.append(CATEGORY_LABELS.get(category, _clip(category, 100)))
+        if published := item.get("publishedAt"):
+            meta.append(f"发布于 {_beijing_time(published)}")
+        elif discovered := item.get("discoveredAt"):
+            meta.append(f"收录于 {_beijing_time(discovered)}")
         if meta:
             lines.append("   - " + "｜".join(meta))
         _append_links(lines, item, primary_label="详情", show_links=show_links)
@@ -544,26 +547,6 @@ def _beijing_time(value: Any) -> str:
         return _clip(value, 80)
 
 
-def _reset_event_time(event: dict) -> datetime:
-    """Rank by occurrence, confirmation or announcement, never editorial updates."""
-
-    for value in (
-        event.get("occurredOn"),
-        event.get("confirmedAt"),
-        event.get("createdAt"),
-    ):
-        if not value:
-            continue
-        try:
-            parsed = datetime.fromisoformat(str(value))
-        except ValueError:
-            continue
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
-        return parsed.astimezone(UTC)
-    return datetime.min.replace(tzinfo=UTC)
-
-
 def format_latest_reset(
     data: dict, *, provider: str = "codex", show_links: bool = True
 ) -> str:
@@ -571,7 +554,7 @@ def format_latest_reset(
 
     display_name, _, _ = _reset_provider_meta(provider)
     events = _dicts(data.get("events"))
-    latest = max(events, key=_reset_event_time) if events else None
+    latest = max(events, key=reset_event_time) if events else None
     return format_codex_resets(
         {**data, "events": [latest] if latest else []},
         1,
@@ -778,14 +761,14 @@ def format_codex_resets(
 def latest_resets(snapshots: dict[str, dict]) -> list[tuple[str, dict]]:
     """List current rollouts and announcements first, then recent confirmations."""
     latest = [
-        (provider, max(_dicts(data.get("events")), key=_reset_event_time, default={}))
+        (provider, max(_dicts(data.get("events")), key=reset_event_time, default={}))
         for provider, data in snapshots.items()
     ]
 
     def priority(entry):
         event = entry[1]
         status = _dict(event.get("presentation")).get("status") or event.get("status")
-        return status in ("in_progress", "announced"), _reset_event_time(event)
+        return status in ("in_progress", "announced"), reset_event_time(event)
 
     return sorted(latest, key=priority, reverse=True)
 
@@ -828,7 +811,7 @@ def format_all_latest_resets(
         failed_names = "、".join(_reset_provider_meta(p)[0] for p in failed)
         lines.append(f"\n部分重置源暂时查询失败：{failed_names}")
     lines.append(
-        "\n发送 /aihot reset <codex|claude|antigravity|grok> 查看完整原帖与详情"
+        f"\n发送 /aihot reset <{'|'.join(RESET_PROVIDERS)}> 查看完整原帖与详情"
     )
     return _finish(lines, show_links=show_links)
 
@@ -846,8 +829,7 @@ def iter_reset_notifications(
     than one page is acknowledged only after its last page succeeds.
     """
 
-    _, source_label, calendar_url = _reset_provider_meta(provider)
-    display_name = _reset_provider_meta(provider)[0]
+    display_name, source_label, calendar_url = _reset_provider_meta(provider)
     header = (
         "【重置监控：新增或更新】\n"
         f"AI HOT · {source_label} / {display_name} 重置记录（北京时间）\n"

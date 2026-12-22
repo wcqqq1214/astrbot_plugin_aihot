@@ -106,6 +106,17 @@ footer { margin-top: .5rem; padding-top: .8rem; border-top: 1px solid var(--rule
 .watch .opinion { color: #e5aab7; }
 time { color: var(--muted); margin-left: auto; white-space: nowrap; font-weight: 400; font-size: .8rem; }
 mark { background: #234541; color: #88f9e2; border-radius: .16rem; }
+.feed h3 { white-space: pre-line; line-height: 1.44; font-size: 1.13rem; }
+.feed .desc { line-height: 1.53; font-size: .97rem; margin-top: .3rem; color: #b7c7c9; }
+.search .desc { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.feed article { padding-block: .92rem; }
+.feed article:first-child { padding-top: 1.12rem; }
+.feed .status { font-size: .85rem; margin-bottom: .36rem; gap: .46rem; white-space: nowrap; }
+.feed .src { min-width: 0; color: #b1c2c5; font-weight: 450; text-overflow: ellipsis; overflow: hidden; }
+.feed .src::before { content: "·"; margin-right: .46rem; color: #768d93; }
+.feed time { font-size: .84rem; }
+.feed .hint { border-top: 1px solid var(--rule); padding: .88rem 0 .26rem; }
+.feed mark { color: #77efdf; background: transparent; }
 .story { --mint: #86d8ee; }
 .story h1 { font-size: 1.46rem; line-height: 1.36; text-wrap: balance; }
 .latest { margin: .72rem 0 .78rem; padding-left: .74rem; border-left: .15rem solid var(--mint); color: #dcedf4; }
@@ -131,7 +142,7 @@ section + section .label { margin-top: .36rem; }
 .page { color: var(--mint); font-weight: 650; margin-left: .55rem; white-space: nowrap; }
 </style>
 </head>
-<body class="{{ layout|e }}">
+<body class="{{ layout|e }}{% if feed %} feed {{ feed|e }}{% endif %}">
 {% macro highlight(parts) -%}
 {% for part in parts %}{% if loop.index is even %}<mark>{{ part|e }}</mark>{% else %}{{ part|e }}{% endif %}{% endfor %}
 {%- endmacro %}
@@ -213,7 +224,9 @@ section + section .label { margin-top: .36rem; }
       {% elif item.pill %}
       <div class="status {{ item.tone|e }}">
         {% if item.number %}<span class="number">{{ "%02d"|format(item.number) }}</span>{% endif %}
-        {{ item.pill|e }}<time>{{ item.relative }}</time>
+        {{ item.pill|e }}
+        {% if item.source %}<span class="src">{{ item.source|e }}</span>{% endif %}
+        {% if item.time %}<time>{{ item.time|e }}</time>{% endif %}
       </div>
       {% endif %}
       {% if layout == "watch" %}
