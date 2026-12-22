@@ -197,7 +197,7 @@ def _error_summary(exc: Exception) -> str:
     if isinstance(exc, AihotAPIError) and exc.status in (429, *HOURLY_LIMIT_STATUSES):
         return "AI HOT 请求过于频繁，将在后续检查中重试。"
     if isinstance(exc, AihotError):
-        return "AI HOT 查询或通知投递失败，请稍后重试或检查平台连接。"
+        return "AI HOT 查询或推送失败，稍后会重试，也可检查下平台连接。"
     return "检查或通知发送失败，请查看插件日志。"
 
 

@@ -162,7 +162,7 @@ def _append_daily_item(
 def _finish(lines: list[str], *, omitted: int = 0, show_links: bool = True) -> str:
     attribution = ATTR_TEXT if show_links else ATTR_TEXT_NO_LINK
     if omitted > 0:
-        lines.append(f"…（因消息长度/显示范围限制，另有 {omitted} 条未显示）")
+        lines.append(f"…（另有 {omitted} 条未显示）")
     lines.append("\n" + attribution)
     result = "\n".join(lines)
     if len(result) <= MAX_MESSAGE_CHARS:
@@ -198,7 +198,7 @@ def format_items(
 
     items = _dicts(data.get("items"))
     if not items:
-        return "AI HOT：当前没有符合条件的动态。"
+        return "AI HOT：没找到符合条件的动态。"
     try:
         limit = max(1, int(show))
     except (TypeError, ValueError):
@@ -340,7 +340,7 @@ def format_hot_topics(data: dict, *, show_links: bool = True) -> str:
     if len(items) > visible:
         lines.append(f"…（榜单另有 {len(items) - visible} 条未显示）")
     if any(topic.get("storyPublicId") for topic in items[:visible]):
-        lines.append("\n发送 /aihot story <名次> 查看事件详情")
+        lines.append("\n发 /aihot story <名次> 看事件详情")
     return _finish(lines, show_links=show_links)
 
 
@@ -810,9 +810,7 @@ def format_all_latest_resets(
     if failed:
         failed_names = "、".join(_reset_provider_meta(p)[0] for p in failed)
         lines.append(f"\n部分重置源暂时查询失败：{failed_names}")
-    lines.append(
-        f"\n发送 /aihot reset <{'|'.join(RESET_PROVIDERS)}> 查看完整原帖与详情"
-    )
+    lines.append(f"\n发 /aihot reset <{'|'.join(RESET_PROVIDERS)}> 看原帖和详情")
     return _finish(lines, show_links=show_links)
 
 

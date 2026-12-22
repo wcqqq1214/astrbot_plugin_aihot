@@ -190,9 +190,9 @@ def _parse_items_args(raw: object) -> tuple[int, str | None, str]:
             window = token
         else:
             raise ValueError(
-                f"无法识别的筛选参数“{token}”；"
-                "分类可选：模型/产品/产业/论文/技巧/观点。"
-                "时间窗口仅支持 m、h、d，例如 30m、5h、3d，最长 7d。"
+                f"没认出筛选参数“{token}”。"
+                "分类可选：模型/产品/产业/论文/技巧/观点；"
+                "时间窗口只支持 m、h、d（如 30m、5h、3d），最长 7d。"
             )
     return (10 if limit is None else limit), category, window or "7d"
 
@@ -204,8 +204,8 @@ def _subscription_args(command: str, raw: str) -> tuple[str, str]:
     args = args.strip()
     if action == "clear" and args.lower() != "all":
         raise ValueError(
-            f"仅关闭本会话请用 /aihot {command} off。"
-            f"清空所有会话请用 /aihot {command} clear all。"
+            f"只想关掉本会话的话用 /aihot {command} off；"
+            f"要清空所有会话，请写完整：/aihot {command} clear all。"
         )
     return action, args
 
@@ -291,7 +291,7 @@ def _parse_watch_rules(raw: str) -> tuple[list[str], list[str]]:
             cat = _ITEMS_CATEGORY_ALIASES.get(cat_raw)
             if cat is None:
                 raise ValueError(
-                    f"无法识别的分类“{cat_raw}”，可选：模型/产品/产业/论文/技巧/观点"
+                    f"没有“{cat_raw}”这个分类，可选：模型/产品/产业/论文/技巧/观点"
                 )
             if cat not in categories:
                 categories.append(cat)
@@ -319,33 +319,33 @@ def _help_text(show_links: bool = True, card_render: bool = False) -> str:
         )
         if card_render:
             links += (
-                "/aihot link items [序号] 或 /aihot link search [序号]，默认第 1 条\n"
-                "/aihot link story 查看最近事件卡片的报道\n"
+                "/aihot link items [序号] / search [序号]  取卡片原文（默认第 1 条）\n"
+                "/aihot link story  列最近事件卡片的报道链接\n"
             )
     return (
         "【动态与热点】\n"
-        "/aihot items [分类] [时间窗口] [数量] 精选动态\n"
-        "/aihot search [时间窗口] <关键词> 搜索全部动态\n"
-        "窗口从 1m 到 7d，默认 7d，例如 30m、5h、3d\n"
-        "分类可选模型、产品、产业、论文、技巧、观点\n"
-        "/aihot hot 热点榜\n"
-        "/aihot story <名次|事件 ID|链接> 事件详情\n"
-        f"/aihot reset [{'|'.join(RESET_PROVIDER_ORDER)}|all] 重置状态\n"
+        "/aihot items [分类] [时间窗口] [数量]  精选动态\n"
+        "/aihot search [时间窗口] <关键词>  搜索全部动态\n"
+        "窗口支持 1m–7d（默认 7d），如 30m、5h、3d\n"
+        "分类：模型、产品、产业、论文、技巧、观点\n"
+        "/aihot hot  热点榜\n"
+        "/aihot story <名次|事件 ID|链接>  事件详情\n"
+        f"/aihot reset [{'|'.join(RESET_PROVIDER_ORDER)}|all]  重置状态\n"
         "\n【报告与索引】\n"
-        "/aihot daily [YYYY-MM-DD] 日报\n"
-        "/aihot weekly [YYYY-Www] 周报\n"
-        "/aihot monthly [YYYY-MM] 月报\n"
-        "/aihot dailies [数量] 日报索引\n"
-        "/aihot weeklies [数量] 周报索引\n"
-        "/aihot monthlies [数量] 月报索引\n"
+        "/aihot daily [YYYY-MM-DD]  日报\n"
+        "/aihot weekly [YYYY-Www]  周报\n"
+        "/aihot monthly [YYYY-MM]  月报\n"
+        "/aihot dailies [数量]  日报索引\n"
+        "/aihot weeklies [数量]  周报索引\n"
+        "/aihot monthlies [数量]  月报索引\n"
         f"{links}"
         "\n【订阅管理 · 管理员】\n"
-        "/aihot push on/off [daily|weekly|monthly|all] 定时推送\n"
-        f"/aihot resetwatch on/off [源...|all] 重置监控，每 {POLL_MINUTES} 分钟检查\n"
-        f"/aihot watch add/remove <关键词|分类...> 动态雷达，每 {WATCH_POLL_MINUTES} 分钟检查\n"
-        '短语加双引号，例如 /aihot watch add "Claude Code"\n'
-        "三类订阅均可用 status 查看、off 关闭本会话。\n"
-        "clear all 会清空该类订阅的所有会话。\n"
+        "/aihot push on/off [daily|weekly|monthly|all]  定时推送\n"
+        f"/aihot resetwatch on/off [源...|all]  重置监控（每 {POLL_MINUTES} 分钟查一次）\n"
+        f"/aihot watch add/remove <关键词|分类...>  动态雷达（每 {WATCH_POLL_MINUTES} 分钟查一次）\n"
+        '短语用双引号包住，如 /aihot watch add "Claude Code"\n'
+        "三类订阅都能用 status 看状态、off 关掉本会话；"
+        "clear all 会清空全部会话。\n"
         + (ATTR_TEXT if show_links else ATTR_TEXT_NO_LINK)
     )
 
@@ -429,7 +429,7 @@ class AihotPlugin(Star):
             if filters:
                 title += f"（{'｜'.join(filters)}）"
             if window != "7d" and not data.get("items"):
-                return f"{title}：暂无符合条件的动态。"
+                return f"{title}：这段时间没有符合条件的动态。"
             return format_items(
                 data, show, requested=limit, title=title, show_links=show_links
             )
@@ -583,24 +583,22 @@ class AihotPlugin(Star):
         self, event: AstrMessageEvent, kind: str = "", issue: str = ""
     ):
         if not self._show_links_for_event(event):
-            return event.plain_result("当前会话已关闭链接展示。")
+            return event.plain_result("这个会话已关闭链接显示。")
         kind = kind.lower()
         if kind in ("items", "search") or (kind == "story" and not issue):
             if not self._card_render_enabled():
-                return event.plain_result(
-                    "当前未开启卡片，原文链接随文字查询结果返回。"
-                )
+                return event.plain_result("没开卡片渲染时，链接会直接附在文字回复里。")
             key = (event.unified_msg_origin, event.get_sender_id(), kind)
             replies = self._card_links.get(key)
             if not replies:
                 return event.plain_result(
-                    f"没有可用的卡片记录，请先用 /aihot {kind} 查询。"
+                    f"还没找到刚才的卡片记录，先发一次 /aihot {kind} 试试。"
                 )
             if not issue:
                 return await self._text_reply(event, replies[0], plain=True)
             if not issue.isdecimal() or not 1 <= int(issue) <= len(replies):
                 return event.plain_result(
-                    f"请使用 /aihot link {kind} [序号]，序号为 1–{len(replies)}，默认取第 1 条。"
+                    f"用法：/aihot link {kind} [序号]，范围 1–{len(replies)}，不填默认第 1 条。"
                 )
             return await self._text_reply(event, replies[int(issue) - 1], plain=True)
         if kind in RESET_PROVIDERS and not issue:
@@ -630,7 +628,7 @@ class AihotPlugin(Star):
             if 1 <= rank <= HOT_BOARD_SIZE:
                 return await self._ranked_topic(event, rank)
             raise ValueError(
-                "请使用 /aihot link 1 或 /aihot link daily [日期]。更多用法见 /aihot help。"
+                "用法不对，比如 /aihot link 1 或 /aihot link daily [日期]，完整说明发 /aihot help。"
             )
 
         return await self._run(event, fetch, format_links, plain=True)
@@ -785,9 +783,9 @@ class AihotPlugin(Star):
 
     async def _push_on(self, event: AstrMessageEvent, target: str) -> str:
         if not target:
-            return "开启推送失败：当前会话没有可保存的目标。"
+            return "开启推送失败：拿不到当前会话的发送地址。"
         if self._push_job_id is None and not await self._schedule_push():
-            return "开启推送失败：无法访问定时调度器。"
+            return "开启推送失败：定时调度器暂不可用。"
         if target not in self._push_targets:
             self._push_targets = [*self._push_targets, target]
             await self.put_kv_data(PUSH_TARGETS_KV, self._push_targets)
@@ -805,10 +803,10 @@ class AihotPlugin(Star):
         self, event: AstrMessageEvent, target: str, kinds: list[str]
     ) -> str:
         if not target:
-            return "开启推送失败：当前会话没有可保存的目标。"
+            return "开启推送失败：拿不到当前会话的发送地址。"
         for kind in kinds:
             if not await self._schedule_push_kind(kind):
-                return f"开启{_PUSH_KIND_LABELS[kind]}失败：无法访问定时调度器。"
+                return f"开启{_PUSH_KIND_LABELS[kind]}失败：定时调度器暂不可用。"
         for kind in kinds:
             targets = self._push_targets_for(kind)
             if target not in targets:
@@ -849,7 +847,7 @@ class AihotPlugin(Star):
             remaining = [t for t in targets if t != target]
             if not remaining:
                 if not await self._unschedule_push_kind(kind):
-                    return f"关闭{_PUSH_KIND_LABELS[kind]}失败：定时任务仍保留，未修改配置。"
+                    return f"关闭{_PUSH_KIND_LABELS[kind]}失败：定时任务没删掉，先保留原设置。"
                 self._set_push_targets_for(kind, [])
                 await self.delete_kv_data(self._push_kv_for(kind))
             else:
@@ -866,7 +864,7 @@ class AihotPlugin(Star):
 
     async def _push_clear(self) -> str:
         if not await self._unschedule_push():
-            return "关闭推送失败：定时任务仍保留，未修改配置。"
+            return "关闭推送失败：定时任务没删掉，先保留原设置。"
         self._push_targets = []
         await self.delete_kv_data(PUSH_TARGETS_KV)
         self.config["push_enable"] = False
@@ -885,7 +883,7 @@ class AihotPlugin(Star):
             self.config["push_enable"] = False
             await self._save_config()
         if failed:
-            return f"关闭{'、'.join(failed)}失败，这些订阅已保留，其余推送已关闭。"
+            return f"{'、'.join(failed)}关闭失败，仍保留原订阅；其他的已关闭。"
         return "已关闭所有会话的 AI HOT 定时推送。"
 
     async def _load_push_targets(self, kv_key: str = PUSH_TARGETS_KV) -> list[str]:
@@ -981,7 +979,7 @@ class AihotPlugin(Star):
                 await self._reset_monitor.disable()
                 return event.plain_result("已关闭 AI HOT 重置监控（所有会话）。")
             if not target:
-                return event.plain_result("操作失败：当前会话没有可保存的目标。")
+                return event.plain_result("操作失败：拿不到当前会话的发送地址。")
             if action == "off":
                 providers = _parse_reset_providers(
                     provider_tokens, default_all_on_empty=True
@@ -1014,7 +1012,7 @@ class AihotPlugin(Star):
             return event.plain_result(self._error_text(exc))
         except Exception:
             self.logger.exception("AI HOT reset watch configuration failed.")
-            return event.plain_result("重置监控设置失败，请查看插件日志后重试。")
+            return event.plain_result("重置监控没设成功，可以看看插件日志再试。")
         current = self._reset_monitor.subscribed_providers(target)
         if not added:
             return event.plain_result(
@@ -1074,12 +1072,12 @@ class AihotPlugin(Star):
                 await self._watch_monitor.disable()
                 return event.plain_result("已关闭 AI HOT 动态雷达（所有会话）。")
             if not target:
-                return event.plain_result("操作失败：当前会话没有可保存的目标。")
+                return event.plain_result("操作失败：拿不到当前会话的发送地址。")
             if action == "off":
                 if rules:
                     return event.plain_result(
-                        f"移除指定规则请用 /aihot watch remove {rules}。"
-                        "关闭本会话全部规则请用 /aihot watch off。"
+                        f"只想删掉某条规则请用 /aihot watch remove {rules}；"
+                        "关掉本会话的全部规则直接发 /aihot watch off。"
                     )
                 if not await self._watch_monitor.disable(target):
                     return event.plain_result("本会话未订阅 AI HOT 动态雷达。")
@@ -1099,7 +1097,7 @@ class AihotPlugin(Star):
                     )
                 return event.plain_result(
                     f"已为本会话添加动态雷达规则：{self._format_watch_rules(added_kw, added_cat)}；"
-                    f"每 {WATCH_POLL_MINUTES} 分钟增量检查，仅推送之后新增或更新的精选动态。"
+                    f"每 {WATCH_POLL_MINUTES} 分钟查一次，只推之后新增或更新的精选内容。"
                     + self._proactive_note(event)
                 )
             removed_kw, removed_cat = await self._watch_monitor.remove_rules(
@@ -1111,7 +1109,7 @@ class AihotPlugin(Star):
             suffix = (
                 f"，当前仍订阅：{self._format_watch_rules(kw_now, cat_now)}。"
                 if kw_now or cat_now
-                else "，本会话已无剩余规则并自动退订。"
+                else "，本会话没有其他规则了，已自动退订。"
             )
             return event.plain_result(
                 f"已移除动态雷达规则：{self._format_watch_rules(removed_kw, removed_cat)}{suffix}"
@@ -1124,7 +1122,7 @@ class AihotPlugin(Star):
             return event.plain_result(self._error_text(exc))
         except Exception:
             self.logger.exception("AI HOT watch configuration failed.")
-            return event.plain_result("动态雷达设置失败，请查看插件日志后重试。")
+            return event.plain_result("动态雷达没设成功，可以看看插件日志再试。")
 
     @staticmethod
     def _format_watch_rules(keywords: list[str], categories: list[str]) -> str:
@@ -1167,10 +1165,10 @@ class AihotPlugin(Star):
 
     @filter.llm_tool(name="aihot_search_news")
     async def _llm_search_news(self, event: AstrMessageEvent, query: str) -> str:
-        """搜索 AI HOT 最近 7 天的 AI 行业动态。用户询问某家 AI 公司、模型、产品或技术话题的最新消息时调用。
+        """搜索 AI HOT 近 7 天的 AI 动态。用户问起某家公司、模型、产品或话题的最新消息时调用。
 
         Args:
-            query(string): 搜索关键词，2–200 个字符，例如公司名、模型名或话题
+            query(string): 2–200 字的搜索词，如公司名、模型名或话题
         """
 
         show = self._show_limit()
@@ -1186,7 +1184,7 @@ class AihotPlugin(Star):
 
     @filter.llm_tool(name="aihot_latest_daily")
     async def _llm_latest_daily(self, event: AstrMessageEvent) -> str:
-        """获取 AI HOT 最新一期 AI 日报。用户想了解今天或最近的 AI 行业要闻时调用。"""
+        """取 AI HOT 最新一期日报。用户想看今天或最近的 AI 要闻时调用。"""
 
         return await self._fetch_text(
             self._client.get_latest_daily, self._renderer(format_daily, event=event)
@@ -1194,7 +1192,7 @@ class AihotPlugin(Star):
 
     @filter.llm_tool(name="aihot_hot_topics")
     async def _llm_hot_topics(self, event: AstrMessageEvent) -> str:
-        """获取 AI HOT 当前多来源 AI 热点榜 Top 10。用户询问现在 AI 圈最热的话题时调用。"""
+        """取 AI HOT 当前多来源热点榜 Top 10。用户问现在 AI 圈在聊什么时调用。"""
 
         return await self._fetch_text(
             self._client.get_hot_topics, self._renderer(format_hot_topics, event=event)
@@ -1351,7 +1349,7 @@ class AihotPlugin(Star):
             job_name = PUSH_JOB_ID
             expr = f"{mm} {hh} * * *"
             handler = self._run_push
-            desc = "AI HOT experimental daily push"
+            desc = "AI HOT daily push"
         elif kind == "weekly":
             job_name = WEEKLY_PUSH_JOB_ID
             expr = f"{mm} {hh} * * mon"
@@ -1887,8 +1885,8 @@ class AihotPlugin(Star):
         if platform not in PROACTIVE_LIMITED_PLATFORMS:
             return ""
         return (
-            "\n提示：QQ 官方平台对主动消息有频次和场景限制；频道场景需要近期有消息互动，"
-            "否则 AstrBot 会跳过发送。"
+            "\n提示：QQ 官方对主动消息有限制，频道需要最近有人发过消息才能送达，"
+            "否则 AstrBot 会跳过。"
         )
 
     async def _save_config(self) -> None:
@@ -1960,7 +1958,7 @@ class AihotPlugin(Star):
             elif exc.status >= 500:
                 text = "AI HOT 服务暂时不可用，请稍后再试。"
             else:
-                text = f"AI HOT 未接受这次请求（{exc.code}），请检查参数。"
+                text = f"请求被 AI HOT 拒绝了（{exc.code}），检查下参数。"
             return text + suffix
         if isinstance(exc, AihotDataError):
             return "AI HOT 返回的数据格式异常，暂时无法展示。"

@@ -33,6 +33,17 @@ _RESET_STATUS_TONES = {
     "expired_unconfirmed": "amber",
     "likely_completed": "slate",
 }
+_RESET_CARD_STATUS_LABELS = {
+    "announced": "预告",
+    "in_progress": "进行中 · 待确认",
+    "confirmed": "已确认",
+    "expired_unconfirmed": "窗口已过 · 待确认",
+    "likely_completed": "推测已完成 · 非官方",
+}
+_RESET_CARD_BASIS_LABELS = {
+    **fmt._RESET_ESTIMATE_BASIS_LABELS,
+    "assumed": "按半日估算",
+}
 
 
 def _short_time(value: Any) -> str:
@@ -198,7 +209,7 @@ def build_daily_card(data: dict, *, notice: str = "") -> dict[str, Any]:
     """Build a daily edition, showing the lead story once with its source."""
     report = fmt._dict(data.get("report"))
     if not report:
-        return _base_card(badge="日报", title="暂无可用的日报", notice=notice)
+        return _base_card(badge="日报", title="暂无日报", notice=notice)
     lead = fmt._dict(report.get("lead"))
     date = fmt._clip(report.get("date"), 40)
     lead_item, body = fmt.daily_sections(report)
@@ -231,7 +242,7 @@ def build_period_card(
     """Build a weekly or monthly edition with the API's coverage dates."""
     report = fmt._dict(data.get("report"))
     if not report:
-        return _base_card(badge=kind, title=f"暂无可用的{kind}", notice=notice)
+        return _base_card(badge=kind, title=f"暂无{kind}", notice=notice)
     period = fmt._clip(report.get(period_key), 40)
     start, end = report.get("periodStart"), report.get("periodEnd")
     sections = [
@@ -304,8 +315,8 @@ def build_hot_topics_card(data: dict) -> dict[str, Any]:
     card = _base_card(
         layout="hot",
         badge="热点榜",
-        title=f"全网热点 Top {count}" if count else "全网热点",
-        hint="事件时间线　/aihot story <名次>"
+        title=f"AI 热点 Top {count}" if count else "AI 热点",
+        hint="查看详情　/aihot story <名次>"
         if any(t.get("storyPublicId") for t in items)
         else "",
         sections=sections,
@@ -343,7 +354,7 @@ def build_story_card(data: dict) -> dict[str, Any]:
         else [],
     )
     card.update(
-        status=fmt._STATUS_LABELS.get(story.get("status"), "事件追踪"),
+        status=fmt._STATUS_LABELS.get(story.get("status"), "详情"),
         stats=[f"{count} 篇报道", f"{story.get('sourceCount', 0)} 个来源"],
         latest=fmt._clip(story.get("latest"), 180),
         latest_at=_short_time(story.get("latestAt")) if story.get("latestAt") else "",
@@ -368,7 +379,7 @@ def _format_reset_card_item(
     view = fmt.codex_reset_view(event)
     status = view["status"]
     label = view["label"] or fmt._RESET_TYPE_LABELS.get(view["type"], "重置")
-    status_label = fmt._RESET_STATUS_LABELS.get(status, "未知")
+    status_label = _RESET_CARD_STATUS_LABELS.get(status, "未知")
     display_name = fmt.RESET_PROVIDERS[provider]["name"]
     title = (view["title"] or label).removeprefix(display_name + " ")
     scope = view["audience"] or view["scope"]
@@ -404,17 +415,17 @@ def _format_reset_card_item(
         facts.append(("确认依据", "到账回执核验"))
     timeline = []
     if view["reportedAt"]:
-        timeline.append(("生效公告 · 非到账时间", _short_time(view["reportedAt"])))
+        timeline.append(("公告发布 · 非到账时间", _short_time(view["reportedAt"])))
     if schedule:
-        timing = "时间含推断" if view["timeInferred"] else "非执行时间"
-        timeline.append((f"原始预告 · {timing}", fmt._time_range(schedule)))
+        timing = "含推断" if view["timeInferred"] else "非实际执行"
+        timeline.append((f"预告窗口 · {timing}", fmt._time_range(schedule)))
     if estimate:
-        basis = fmt._RESET_ESTIMATE_BASIS_LABELS.get(estimate["basis"], "仅供参考")
+        basis = _RESET_CARD_BASIS_LABELS.get(estimate["basis"], "仅供参考")
         timeline.append((f"预计生效 · {basis}", fmt._time_range(estimate)))
     if occurred:
-        timeline.append(("已核实发生日期", _short_time(occurred)))
+        timeline.append(("核实日期", _short_time(occurred)))
     if confirmed:
-        timeline.append(("确认帖 · 非精确执行时间", _short_time(confirmed)))
+        timeline.append(("确认帖 · 非执行时间", _short_time(confirmed)))
     quotes = []
     for post in view["posts"]:
         if post["text"]:
@@ -445,12 +456,10 @@ def build_reset_card(
     if latest_only and events:
         events = [max(events, key=fmt.reset_event_time)]
     card_items = [_format_reset_card_item(event, provider) for event in events]
-    badge = "重置监控：新增或更新" if notification else f"{source_label} · 额度重置"
+    badge = "额度重置更新" if notification else f"{source_label} · 额度重置"
     title = f"{display_name} 最新重置" if latest_only else f"{display_name} 重置记录"
     subtitle = (
-        f"AIHOT 最近检查 · {_short_time(data['checkedAt'])}"
-        if data.get("checkedAt")
-        else ""
+        f"上游检查于 {_short_time(data['checkedAt'])}" if data.get("checkedAt") else ""
     )
     sections = [{"title": "", "summary": "", "items": card_items}] if card_items else []
     card = _base_card(
@@ -477,19 +486,19 @@ def build_all_resets_card(
                     "icon": _ICONS[provider],
                     "pill": "暂无记录",
                     "tone": "slate",
-                    "title": "暂无公开重置记录",
+                    "title": "近期无公开记录",
                 }
             )
     notice = ""
     if failed:
         names = "、".join(fmt.RESET_PROVIDERS[p]["name"] for p in failed)
-        notice = f"部分重置源暂时查询失败：{names}"
+        notice = f"以下重置源暂时没查到：{names}"
     sections = [{"title": "", "summary": "", "items": card_items}] if card_items else []
     return _base_card(
         layout="overview",
-        badge="额度重置总览",
-        title="全平台最新重置状态",
-        hint="发送 /aihot reset codex 查看详情，可替换平台名",
+        badge="重置总览",
+        title="各平台最新重置",
+        hint="发 /aihot reset codex 看详情，平台名可替换",
         notice=notice,
         sections=sections,
     )
@@ -568,17 +577,21 @@ def build_items_card(
     unit = {"m": "分钟", "h": "小时", "d": "天"}[window[-1]]
     period = f"近 {window[:-1]} {unit}"
     if data.get("site_timeline"):
-        period = "官网时间线 · " + period
+        period = "官网" + period
     title = (
         f"搜索「{keyword}」"
         if keyword
-        else fmt.CATEGORY_LABELS.get(category, "") + "精选动态"
+        else (
+            f"{fmt.CATEGORY_LABELS[category]} · 精选"
+            if category in fmt.CATEGORY_LABELS
+            else "精选动态"
+        )
     )
     card = _base_card(
         layout="watch",
         badge=f"{period} · {len(rows)} 条",
         title=title,
-        notice=f"单条回复最多显示 {show} 条"
+        notice=f"本次最多展示 {show} 条"
         if requested and requested > show == len(rows)
         else "",
         sections=[{"title": "", "summary": "", "items": rows}],
@@ -607,7 +620,7 @@ def build_watch_alert_card(
             labels.append(f"分类 · {category}")
         if hits:
             labels.append("关键词 · " + "、".join(hits))
-        pill = "　".join(labels) or "命中：" + "、".join(reasons)
+        pill = "　".join(labels) or "命中 · " + "、".join(reasons)
         row = _feed_item(item, pill, hits)
         row["meta"] = _item_meta(item, include_category=not category_hit)
         if published := item.get("publishedAt"):

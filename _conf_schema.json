@@ -1,25 +1,27 @@
 {
   "items_show_limit": {
-    "description": "单条回复最多展示的动态条数",
+    "description": "单次最多展示的动态条数",
     "type": "int",
     "default": 10,
-    "hint": "同时决定向 AI HOT 请求的条数，最大 30"
+    "hint": "向 AI HOT 请求的条数也会按这个上限走，最大 30"
   },
   "push_enable": {
-    "description": "启用每日推送（需先在目标会话执行 /aihot push on）",
+    "description": "开启每日推送",
     "type": "bool",
-    "default": false
+    "default": false,
+    "hint": "先在要接收推送的会话里发 /aihot push on；没有订阅会话时启动会自动关掉"
   },
   "push_time": {
     "description": "每日推送时间（HH:MM）",
     "type": "string",
     "default": "08:00",
-    "hint": "AI HOT 日报每天 08:00（北京时间）发布"
+    "hint": "AI HOT 日报一般每天 08:00（北京时间）更新"
   },
   "push_timezone": {
-    "description": "每日推送时区（IANA 名称）",
+    "description": "每日推送时区",
     "type": "string",
-    "default": "Asia/Shanghai"
+    "default": "Asia/Shanghai",
+    "hint": "填 IANA 时区名，如 Asia/Shanghai"
   },
   "push_include_hot": {
     "description": "每日推送附带热点榜",
@@ -30,30 +32,30 @@
     "description": "回复中显示链接",
     "type": "bool",
     "default": true,
-    "hint": "关闭后不输出详情、原文和原帖链接，仅保留来源标注"
+    "hint": "关掉后只保留来源名，不附详情和原文链接"
   },
   "hide_links_on_qq_official": {
     "description": "QQ 官方平台自动隐藏链接",
     "type": "bool",
     "default": true,
-    "hint": "开启后在 QQ 官方机器人上自动脱链，不影响 Telegram、OneBot 等其他平台；若已在 QQ 开放平台报备域名可关闭"
+    "hint": "QQ 官方机器人默认不发链接，不影响 Telegram、OneBot 等平台；域名报备过可以关掉"
   },
   "image_render": {
-    "description": "长回复交由 AstrBot 转图",
+    "description": "长文字回复交给 AstrBot 转图",
     "type": "bool",
     "default": false,
-    "hint": "开启后超过 AstrBot「文本转图像字数阈值」的指令回复会转为图片；主动推送不受影响，关闭时跟随全局设置"
+    "hint": "指令回复超过 AstrBot 的「文本转图像字数阈值」时转成图片；主动推送不走这里，关闭则跟随全局设置"
   },
   "card_render": {
-    "description": "深色卡片图渲染",
+    "description": "启用深色卡片图",
     "type": "bool",
     "default": false,
-    "hint": "将精选动态、搜索、热榜、事件、日报/周报/月报、重置与雷达渲染为深色卡片（含推送），按条目分页，失败自动回退分段文字；可用 /aihot link 取原文"
+    "hint": "把动态、搜索、热榜、事件、报告、重置和订阅提醒渲染成深色卡片（主动推送也会用），太长自动分页，渲染失败就回退到文字；卡片里的原文可以用 /aihot link 取"
   },
   "user_cooldown_seconds": {
-    "description": "查询指令单用户冷却（秒）",
+    "description": "单用户查询冷却（秒）",
     "type": "int",
     "default": 5,
-    "hint": "同一用户在同一会话两次查询的最短间隔，0 为不限制；管理员不受限"
+    "hint": "同一人在同一会话里连续查询的最短间隔，填 0 不限制，管理员不受影响"
   }
 }
