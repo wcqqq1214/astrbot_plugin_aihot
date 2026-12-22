@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from base64 import b64encode
-from datetime import UTC, datetime
+from datetime import datetime
 from math import ceil
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -175,13 +175,15 @@ def _source_label(name: str) -> str:
     return fmt._clip(name, 48)
 
 
-def _item_meta(item: dict, *, include_category: bool = True) -> str:
+def _item_meta(
+    item: dict, *, include_category: bool = True, include_time: bool = True
+) -> str:
     parts = []
     if source := fmt._source_name(item):
         parts.append(_source_label(source))
     if include_category and (category := item.get("category")):
         parts.append(fmt.CATEGORY_LABELS.get(category, category))
-    if (
+    if include_time and (
         published := item.get("publishedAt")
         or item.get("published_at")
         or item.get("date")
@@ -225,7 +227,7 @@ def build_daily_card(data: dict, *, notice: str = "") -> dict[str, Any]:
     card = _base_card(
         layout="daily",
         badge=f"日报 · {date}" if date else "日报",
-        title=lead.get("title") or f"AI HOT 日报 {date}".strip(),
+        title=lead.get("title") or f"日报 {date}".strip(),
         subtitle=lead.get("leadParagraph"),
         notice=notice,
         sections=sections,
@@ -254,7 +256,7 @@ def build_period_card(
     card = _base_card(
         layout=period_key,
         badge=f"{kind} · {period}" if period else kind,
-        title=report.get("headline") or f"AI HOT {kind} {period}".strip(),
+        title=report.get("headline") or f"{kind} {period}".strip(),
         subtitle=report.get("overview"),
         notice=notice,
         sections=sections,
@@ -404,7 +406,7 @@ def _format_reset_card_item(
         elif estimate:
             facts.append(("预计生效", fmt._time_range(estimate)))
         elif schedule:
-            facts.append(("原始预告", fmt._time_range(schedule)))
+            facts.append(("预告窗口", fmt._time_range(schedule)))
         item["facts"] = facts
         return item
 
@@ -569,15 +571,12 @@ def build_items_card(
         row["number"] = number
         row["source"] = _source_label(fmt._source_name(item))
         if published := item.get("publishedAt"):
-            prefix = "发布 " if data.get("site_timeline") else ""
-            row["time"] = prefix + _short_time(published)
+            row["time"] = _short_time(published)
         elif discovered := item.get("discoveredAt"):
             row["time"] = "收录 " + _short_time(discovered)
         rows.append(row)
     unit = {"m": "分钟", "h": "小时", "d": "天"}[window[-1]]
     period = f"近 {window[:-1]} {unit}"
-    if data.get("site_timeline"):
-        period = "官网" + period
     title = (
         f"搜索「{keyword}」"
         if keyword
@@ -622,18 +621,13 @@ def build_watch_alert_card(
             labels.append("关键词 · " + "、".join(hits))
         pill = "　".join(labels) or "命中 · " + "、".join(reasons)
         row = _feed_item(item, pill, hits)
-        row["meta"] = _item_meta(item, include_category=not category_hit)
         if published := item.get("publishedAt"):
-            stamp = datetime.fromisoformat(published)
-            minutes = int((datetime.now(UTC) - stamp).total_seconds() // 60)
-            if 0 <= minutes < 60:
-                row["time"] = f"{minutes} 分钟前" if minutes else "刚刚"
-            elif minutes >= 60:
-                row["time"] = (
-                    f"{minutes // 60} 小时前"
-                    if minutes < 1440
-                    else f"{minutes // 1440} 天前"
-                )
+            row["time"] = _short_time(published)
+        elif discovered := item.get("discoveredAt"):
+            row["time"] = "收录 " + _short_time(discovered)
+        row["meta"] = _item_meta(
+            item, include_category=not category_hit, include_time=not row.get("time")
+        )
         card_items.append(row)
     sections = [{"title": "", "summary": "", "items": card_items}] if card_items else []
     return _base_card(

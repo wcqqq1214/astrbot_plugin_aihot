@@ -219,7 +219,7 @@ def format_items(
         if category:
             meta.append(CATEGORY_LABELS.get(category, _clip(category, 100)))
         if published := item.get("publishedAt"):
-            meta.append(f"发布于 {_beijing_time(published)}")
+            meta.append(_beijing_time(published))
         elif discovered := item.get("discoveredAt"):
             meta.append(f"收录于 {_beijing_time(discovered)}")
         if meta:
@@ -301,7 +301,7 @@ def format_links(entry: dict) -> str:
     )
     lines = [f"AI HOT · {_clip(title, 180) or '原刊'}"]
     _append_links(
-        lines, entry, indent="", primary_keys=("story", "aihot"), primary_label="AIHOT"
+        lines, entry, indent="", primary_keys=("story", "aihot"), primary_label="AI HOT"
     )
     for index, report in enumerate(_dicts(entry.get("reports"))[:MAX_STORY_REPORTS], 1):
         if url := _link(report, "original", "aihot"):
@@ -781,7 +781,7 @@ def format_all_latest_resets(
 ) -> str:
     """Render a compact overview of the latest reset event per provider."""
 
-    lines = ["AI HOT · 全平台最新重置状态（北京时间）"]
+    lines = ["AI HOT · 各平台最新重置（北京时间）"]
     for provider, latest in latest_resets(snapshots):
         display_name, _, calendar_url = _reset_provider_meta(provider)
         lines.append(f"\n【{display_name}】")
