@@ -111,7 +111,9 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(plugin._push_targets, ["a", "b"])
             await plugin.initialize()
             self.assertEqual(len(cron.added), 1)
-            await plugin._aihot_push(_Event("a"), "clear")
+            self.assertIn("clear all", await plugin._aihot_push(_Event("a"), "clear"))
+            self.assertEqual(plugin._push_targets, ["a", "b"])
+            await plugin._aihot_push(_Event("a"), "clear all")
             self.assertEqual(cron.deleted, ["job-1"])
         finally:
             release.set()
@@ -153,7 +155,7 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         plugin = self._push_plugin(cron)
         try:
             await plugin._aihot_push(_Event("a"), "on")
-            self.assertIn("失败", await plugin._aihot_push(_Event("a"), "clear"))
+            self.assertIn("失败", await plugin._aihot_push(_Event("a"), "clear all"))
             self.assertTrue(plugin.config.get("push_enable"))
             self.assertEqual(plugin._push_targets, ["a"])
         finally:
@@ -380,16 +382,27 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
             limit=3, category="paper", window="24h", by="published"
         )
         self.assertIn("Older", await plugin._aihot_items(event, "8h 3 论文"))
+        text = await plugin._aihot_search(event, "5h Claude Code")
+        self.assertIn("Claude Code", text)
+        self.assertIn("5h", text)
+        self.assertIn("Recent", text)
+        self.assertNotIn("Older", text)
+        plugin._client.get_items.assert_awaited_with(
+            limit=10, mode="all", q="Claude Code", window="24h", by="published"
+        )
 
-    async def test_items_rejects_unsupported_units_before_fetching(self):
+    async def test_invalid_windows_are_rejected_before_fetching(self):
         from unittest.mock import AsyncMock
 
         plugin = self._push_plugin()
         self.addAsyncCleanup(plugin._client.close)
         plugin._client.get_items = AsyncMock(return_value={"items": []})
         event = _Event("chat")
-        for window in ("1s", "1w", "1M"):
+        for window in ("1s", "1w", "1M", "1.5h"):
             self.assertIn("参数有误", await plugin._aihot_items(event, window))
+            self.assertIn(
+                "参数有误", await plugin._aihot_search(event, f"{window} Claude")
+            )
         plugin._client.get_items.assert_not_awaited()
 
     async def test_story_accepts_hot_rank_link_or_public_id(self) -> None:
@@ -450,6 +463,39 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await plugin._client.close()
 
+    async def test_ranks_follow_the_readers_recent_hot_board(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from astrbot.api.event import MessageEventResult
+
+        plugin = self._push_plugin(config={"user_cooldown_seconds": 0})
+        self.addAsyncCleanup(plugin._client.close)
+        event = SimpleNamespace(
+            unified_msg_origin="tg:Group:1",
+            get_sender_id=lambda: "reader",
+            plain_result=lambda text: MessageEventResult().message(text),
+        )
+        first = {
+            "rank": 1,
+            "storyPublicId": "first",
+            "links": {"story": "https://news/first"},
+        }
+        plugin._client.get_hot_topics = AsyncMock(return_value={"items": [first]})
+        plugin._client.get_story = AsyncMock(return_value={"story": {"title": "S"}})
+        await plugin._aihot_hot(event)
+        plugin._client.get_hot_topics.return_value = {
+            "items": [{"rank": 1, "storyPublicId": "next"}]
+        }
+        await plugin._aihot_story(event, "1")
+        plugin._client.get_story.assert_awaited_with("first")
+        link = await plugin._aihot_link(event, "1")
+        self.assertIn("https://news/first", link.get_plain_text())
+        plugin._client.get_hot_topics.assert_awaited_once()
+        event.get_sender_id = lambda: "other"
+        await plugin._aihot_story(event, "1")
+        plugin._client.get_story.assert_awaited_with("next")
+
     async def test_feed_links_follow_the_readers_card_across_pages(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
@@ -478,6 +524,8 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         await plugin._aihot_search(event, "OpenAI")
         pages = [call.args[1] for call in plugin.html_render.await_args_list]
         self.assertGreater(len(pages), 1)
+        first = await plugin._aihot_link(event, "search")
+        self.assertIn("https://news/1", first.chain[0].text.split())
         last = pages[-1]["sections"][0]["items"][-1]["number"]
         reply = await plugin._aihot_link(event, "search", str(last))
         self.assertIn("https://news/10", reply.chain[0].text)
@@ -584,6 +632,8 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
             )
 
         try:
+            self.assertIn("参数有误", await plugin._aihot_items(event("u1"), "1w"))
+            self.assertIn("参数有误", await plugin._aihot_daily(event("u1"), "bad"))
             self.assertEqual(await plugin._run(event("u1"), payload, str), "{}")
             self.assertIn(
                 "请 10 秒后再试", await plugin._run(event("u1"), payload, str)
@@ -1726,11 +1776,23 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Claude、Antigravity", on_reply)
             status_reply = await plugin._aihot_resetwatch(watch_event, "status")
             self.assertIn("Claude、Antigravity", status_reply)
+            refused = await plugin._aihot_resetwatch(watch_event, "clear claude")
+            self.assertIn("clear all", refused)
             off_reply = await plugin._aihot_resetwatch(watch_event, "off claude")
             self.assertIn("当前仍监控：Antigravity", off_reply)
             await plugin._reset_monitor.close()
         finally:
             await plugin._client.close()
+
+    def test_watch_phrase_must_match_within_one_field(self):
+        from astrbot_plugin_aihot.watch_monitor import _match_item
+
+        rule = {"keywords": ["Claude Code"]}
+        item = {"title": "News from Claude", "summary": "Code editors"}
+        self.assertEqual(_match_item(item, rule), [])
+        self.assertEqual(
+            _match_item({"title": "Claude Code updates"}, rule), ["Claude Code"]
+        )
 
     async def test_selected_watch_radar_cursor_409_and_content_free_persistence(self):
         import copy
@@ -2056,13 +2118,21 @@ class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
 
             # /aihot watch commands.
             watch_on = await plugin._aihot_watch(
-                _Event("tg:Group:1"), "add DeepSeek 论文"
+                _Event("tg:Group:1"), """add DeepSeek "Claude Code" O'Reilly 论文"""
             )
             self.assertIn("动态雷达规则", watch_on)
             watch_status = await plugin._aihot_watch(_Event("tg:Group:1"), "status")
             self.assertIn("DeepSeek", watch_status)
+            self.assertIn("Claude Code", watch_status)
+            self.assertIn("O'Reilly", watch_status)
             self.assertIn("论文", watch_status)
-            watch_clear = await plugin._aihot_watch(_Event("tg:Group:1"), "clear")
+            refused = await plugin._aihot_watch(_Event("tg:Group:1"), "clear all 论文")
+            self.assertIn("clear all", refused)
+            removed = await plugin._aihot_watch(
+                _Event("tg:Group:1"), 'remove "Claude Code"'
+            )
+            self.assertIn("已移除", removed)
+            watch_clear = await plugin._aihot_watch(_Event("tg:Group:1"), "clear all")
             self.assertIn("已关闭", watch_clear)
 
             # Unsubscribe weekly/monthly.

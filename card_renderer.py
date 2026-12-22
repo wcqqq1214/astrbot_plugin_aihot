@@ -564,7 +564,7 @@ def build_items_card(
         sections=[{"title": "", "summary": "", "items": rows}],
     )
     card["feed"] = "search" if keyword else "items"
-    card["link_hint"] = f"/aihot link {card['feed']} <序号>"
+    card["link_hint"] = f"/aihot link {card['feed']} [序号]"
     return card
 
 

@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import inspect
 import math
+import re
+import shlex
 import time
 from collections import OrderedDict
 from datetime import UTC, datetime, timedelta
@@ -85,6 +87,7 @@ WATCH_POLL_MINUTES = WATCH_POLL_SECONDS // 60
 INTERACTIVE_TIMEOUT_SECONDS = 20.0
 # The hot-topic board is a Top 10; small numbers in /aihot story are ranks.
 HOT_BOARD_SIZE = 10
+HOT_BOARD_TTL_SECONDS = 10 * 60
 # Bound on remembered senders for the per-user command cooldown.
 MAX_COOLDOWN_ENTRIES = 1024
 MAX_CARD_REPLIES = 128
@@ -127,6 +130,8 @@ _ITEMS_CATEGORY_ALIASES: dict[str, str] = {
 _DAY_MINUTES = 24 * 60
 _MAX_WINDOW_MINUTES = 7 * _DAY_MINUTES
 _WINDOW_MINUTES = {"m": 1, "h": 60, "d": _DAY_MINUTES}
+# Recognize mistyped durations without treating terms like 3D or 5G as windows.
+_WINDOW_TOKEN = re.compile(r"[+-]?\d+(?:\.\d+)?[mhdwsMH]")
 # Daily reports are dated on the Asia/Shanghai calendar and published around
 # 08:00.  A push that fires before publication re-checks for a while before
 # falling back to the newest report.
@@ -155,6 +160,13 @@ def _beijing_clock(moment: datetime | None) -> str:
     return moment.astimezone(ZoneInfo(DAILY_TIMEZONE)).strftime("%Y-%m-%d %H:%M")
 
 
+def _reader_key(event: AstrMessageEvent) -> tuple[str, str] | None:
+    get_sender = getattr(event, "get_sender_id", None)
+    if not get_sender:
+        return None
+    return event.unified_msg_origin, get_sender()
+
+
 def _parse_items_args(raw: object) -> tuple[int, str | None, str]:
     """Parse count, category and rolling window in any order."""
 
@@ -171,7 +183,7 @@ def _parse_items_args(raw: object) -> tuple[int, str | None, str]:
             if category is not None:
                 raise ValueError("只能指定一个分类参数")
             category = _ITEMS_CATEGORY_ALIASES[lower]
-        elif token[-1] in _WINDOW_MINUTES and token[:-1].isdecimal():
+        elif _WINDOW_TOKEN.fullmatch(token):
             if window is not None:
                 raise ValueError("只能指定一个时间窗口")
             window = token
@@ -182,6 +194,19 @@ def _parse_items_args(raw: object) -> tuple[int, str | None, str]:
                 "时间窗口仅支持 m、h、d，例如 30m、5h、3d，最长 7d。"
             )
     return (10 if limit is None else limit), category, window or "7d"
+
+
+def _subscription_args(command: str, raw: str) -> tuple[str, str]:
+    """Require an explicit global scope before clearing any subscription."""
+    action, _, args = raw.strip().partition(" ")
+    action = action.lower() or "status"
+    args = args.strip()
+    if action == "clear" and args.lower() != "all":
+        raise ValueError(
+            f"仅关闭本会话请用 /aihot {command} off。"
+            f"清空所有会话请用 /aihot {command} clear all。"
+        )
+    return action, args
 
 
 def _parse_reset_providers(
@@ -244,7 +269,15 @@ def _parse_push_kinds(
     return [k for k in _PUSH_KIND_ORDER if k in selected]
 
 
-def _parse_watch_rules(tokens: list[str]) -> tuple[list[str], list[str]]:
+def _parse_watch_rules(raw: str) -> tuple[list[str], list[str]]:
+    lexer = shlex.shlex(raw.replace("“", '"').replace("”", '"'), posix=True)
+    lexer.whitespace_split = True
+    lexer.quotes = '"'
+    lexer.commenters = lexer.escape = ""
+    try:
+        tokens = list(lexer)
+    except ValueError as exc:
+        raise ValueError('请用成对的双引号包住短语，例如 "Claude Code"') from exc
     keywords: list[str] = []
     categories: list[str] = []
     for raw_token in tokens:
@@ -275,38 +308,44 @@ def _parse_watch_rules(tokens: list[str]) -> tuple[list[str], list[str]]:
 
 
 def _help_text(show_links: bool = True, card_render: bool = False) -> str:
-    link_help = (
-        "· /aihot link <名次|daily|weekly|monthly|重置平台> [刊期] 获取链接\n"
-        "· /aihot link story <名次|事件 ID> 事件报道原文\n"
-        if show_links
-        else ""
-    )
-    if show_links and card_render:
-        link_help += (
-            "· /aihot link items 1 或 /aihot link search 1 取最近卡片第 1 条原文\n"
-            "· /aihot link story 取最近事件卡片的报道链接\n"
+    links = ""
+    if show_links:
+        links = (
+            "\n【原文链接】\n"
+            "/aihot link <热榜名次|重置平台>\n"
+            "/aihot link <daily|weekly|monthly> [刊期]\n"
+            "/aihot link story <名次|事件 ID>\n"
         )
+        if card_render:
+            links += (
+                "/aihot link items [序号] 或 /aihot link search [序号]，默认第 1 条\n"
+                "/aihot link story 查看最近事件卡片的报道\n"
+            )
     return (
-        "AI HOT 指令：\n"
-        "· /aihot items [分类] [时间窗口] [数量] 精选动态\n"
-        "  分类：模型/产品/产业/论文/技巧/观点，窗口如 30m、5h、3d（默认及最长 7d）\n"
-        "· /aihot hot 热点榜\n"
-        f"{link_help}"
-        "· /aihot daily [YYYY-MM-DD] 日报\n"
-        "· /aihot dailies [数量] 日报索引\n"
-        "· /aihot weekly [YYYY-Www] 周报\n"
-        "· /aihot weeklies [数量] 周报索引\n"
-        "· /aihot monthly [YYYY-MM] 月报\n"
-        "· /aihot monthlies [数量] 月报索引\n"
-        "· /aihot story <名次|publicId|链接> 事件详情\n"
-        "· /aihot search <关键词> 关键词搜索\n"
-        "· /aihot reset [codex|claude|antigravity|grok|all] 最新重置/发卡状态\n"
-        "· /aihot resetwatch on/off [源...|all]|status|clear 重置监控（管理员）\n"
-        "· /aihot watch add/remove/off/status/clear <关键词|分类> 动态雷达（管理员）\n"
-        "· /aihot push on/off/status/clear [daily|weekly|monthly|all] 定时推送（管理员）\n"
-        "\n推送需在目标会话执行 push on，可分别开启日报/周报/月报；clear 清空全部。"
-        f"\n重置监控每 {POLL_MINUTES} 分钟检查，动态雷达每 {WATCH_POLL_MINUTES} 分钟增量追踪。"
-        "\n" + (ATTR_TEXT if show_links else ATTR_TEXT_NO_LINK)
+        "【动态与热点】\n"
+        "/aihot items [分类] [时间窗口] [数量] 精选动态\n"
+        "/aihot search [时间窗口] <关键词> 搜索全部动态\n"
+        "窗口从 1m 到 7d，默认 7d，例如 30m、5h、3d\n"
+        "分类可选模型、产品、产业、论文、技巧、观点\n"
+        "/aihot hot 热点榜\n"
+        "/aihot story <名次|事件 ID|链接> 事件详情\n"
+        "/aihot reset [codex|claude|antigravity|grok|all] 重置状态\n"
+        "\n【报告与索引】\n"
+        "/aihot daily [YYYY-MM-DD] 日报\n"
+        "/aihot weekly [YYYY-Www] 周报\n"
+        "/aihot monthly [YYYY-MM] 月报\n"
+        "/aihot dailies [数量] 日报索引\n"
+        "/aihot weeklies [数量] 周报索引\n"
+        "/aihot monthlies [数量] 月报索引\n"
+        f"{links}"
+        "\n【订阅管理 · 管理员】\n"
+        "/aihot push on/off [daily|weekly|monthly|all] 定时推送\n"
+        f"/aihot resetwatch on/off [源...|all] 重置监控，每 {POLL_MINUTES} 分钟检查\n"
+        f"/aihot watch add/remove <关键词|分类...> 动态雷达，每 {WATCH_POLL_MINUTES} 分钟检查\n"
+        '短语加双引号，例如 /aihot watch add "Claude Code"\n'
+        "三类订阅均可用 status 查看、off 关闭本会话。\n"
+        "clear all 会清空该类订阅的所有会话。\n"
+        + (ATTR_TEXT if show_links else ATTR_TEXT_NO_LINK)
     )
 
 
@@ -323,13 +362,46 @@ class AihotPlugin(Star):
 
     @filter.custom_filter(_BareAihotFilter)
     async def _aihot_bare(self, event: AstrMessageEvent):
-        return await self._aihot_help(event)
+        return event.plain_result(
+            "AI HOT · 常用指令\n"
+            "/aihot items 5h  近 5 小时精选\n"
+            "/aihot search 5h Claude  搜索动态\n"
+            "/aihot hot  热点榜\n"
+            "/aihot story 1  热榜第 1 名详情\n"
+            "/aihot daily  最新日报\n"
+            "/aihot reset  Codex 重置状态\n"
+            "/aihot help  全部指令与订阅管理"
+        )
 
     @_aihot_group.command("help")
     async def _aihot_help(self, event: AstrMessageEvent):
         return event.plain_result(
             _help_text(self._show_links_for_event(event), self._card_render_enabled())
         )
+
+    async def _get_feed(self, window: str, **filters) -> dict:
+        """Keep native AI HOT windows and filter custom ranges by publication time."""
+        if not window[:-1].isdecimal() or window[-1] not in _WINDOW_MINUTES:
+            raise ValueError("时间窗口请用正整数加 m、h、d，例如 30m、5h、3d")
+        minutes = int(window[:-1]) * _WINDOW_MINUTES[window[-1]]
+        if not 1 <= minutes <= _MAX_WINDOW_MINUTES:
+            raise ValueError("时间窗口需在 1m 到 7d 之间，例如 30m、5h、3d")
+        api_window = "24h" if minutes <= _DAY_MINUTES else "7d"
+        if minutes in (_DAY_MINUTES, _MAX_WINDOW_MINUTES):
+            return await self._client.get_items(window=api_window, **filters)
+
+        # Published order makes one page sufficient for the requested limit.
+        data = await self._client.get_items(
+            window=api_window, by="published", **filters
+        )
+        now = datetime.now(UTC)
+        start = now - timedelta(minutes=minutes)
+        items = []
+        for item in data["items"]:
+            stamp = item.get("publishedAt") or item["discoveredAt"]
+            if start <= datetime.fromisoformat(stamp) <= now:
+                items.append(item)
+        return {"items": items}
 
     @_aihot_group.command("items")
     async def _aihot_items(self, event: AstrMessageEvent, args: GreedyStr):
@@ -340,30 +412,9 @@ class AihotPlugin(Star):
         async def fetch():
             nonlocal limit, category, window
             limit, category, window = _parse_items_args(args)
-            minutes = int(window[:-1]) * _WINDOW_MINUTES[window[-1]]
-            if not 1 <= minutes <= _MAX_WINDOW_MINUTES:
-                raise ValueError("时间窗口需在 1m 到 7d 之间，例如 30m、5h、3d")
-            api_window = "24h" if minutes <= _DAY_MINUTES else "7d"
-            if minutes in (_DAY_MINUTES, _MAX_WINDOW_MINUTES):
-                return await self._client.get_items(
-                    limit=min(limit, show), category=category, window=api_window
-                )
-
-            # Match the API's published ordering so one page covers the requested limit.
-            data = await self._client.get_items(
-                limit=min(limit, show),
-                category=category,
-                window=api_window,
-                by="published",
+            return await self._get_feed(
+                window, limit=min(limit, show), category=category
             )
-            now = datetime.now(UTC)
-            start = now - timedelta(minutes=minutes)
-            items = []
-            for item in data["items"]:
-                stamp = item.get("publishedAt") or item["discoveredAt"]
-                if start <= datetime.fromisoformat(stamp) <= now:
-                    items.append(item)
-            return {"items": items}
 
         def format_reply(data):
             filters: list[str] = []
@@ -391,12 +442,27 @@ class AihotPlugin(Star):
 
     @_aihot_group.command("hot")
     async def _aihot_hot(self, event: AstrMessageEvent):
-        return await self._run(
+        topics = None
+
+        async def fetch():
+            nonlocal topics
+            data = await self._client.get_hot_topics()
+            topics = data["items"][:HOT_BOARD_SIZE]
+            return data
+
+        result = await self._run(
             event,
-            self._client.get_hot_topics,
+            fetch,
             self._renderer(format_hot_topics, event=event),
             card_builder=build_hot_topics_card,
         )
+        reader = _reader_key(event)
+        if reader is not None and topics is not None:
+            self._hot_boards[reader] = (self._clock() + HOT_BOARD_TTL_SECONDS, topics)
+            self._hot_boards.move_to_end(reader)
+            if len(self._hot_boards) > MAX_CARD_REPLIES:
+                self._hot_boards.popitem(last=False)
+        return result
 
     @_aihot_group.command("daily")
     async def _aihot_daily(self, event: AstrMessageEvent, date: str = ""):
@@ -481,9 +547,14 @@ class AihotPlugin(Star):
         }[kind]
         return await (by_issue(issue) if issue else current())
 
-    async def _ranked_topic(self, rank: int) -> dict:
-        hot = await self._client.get_hot_topics()
-        for topic in hot["items"]:
+    async def _ranked_topic(self, event: AstrMessageEvent, rank: int) -> dict:
+        reader = _reader_key(event)
+        board = self._hot_boards.get(reader)
+        if board and self._clock() < board[0]:
+            topics = board[1]
+        else:
+            topics = (await self._client.get_hot_topics())["items"]
+        for topic in topics:
             if topic["rank"] == rank:
                 return topic
         raise ValueError(f"热点榜当前没有第 {rank} 名")
@@ -506,11 +577,11 @@ class AihotPlugin(Star):
                 return event.plain_result(
                     f"没有可用的卡片记录，请先用 /aihot {kind} 查询。"
                 )
-            if kind == "story":
+            if not issue:
                 return await self._text_reply(event, replies[0], plain=True)
             if not issue.isdecimal() or not 1 <= int(issue) <= len(replies):
                 return event.plain_result(
-                    f"请使用 /aihot link {kind} <序号>，序号为 1–{len(replies)}。"
+                    f"请使用 /aihot link {kind} [序号]，序号为 1–{len(replies)}，默认取第 1 条。"
                 )
             return await self._text_reply(event, replies[int(issue) - 1], plain=True)
         if kind in RESET_PROVIDERS and not issue:
@@ -525,10 +596,12 @@ class AihotPlugin(Star):
             if kind in ("daily", "weekly", "monthly"):
                 return (await self._report(kind, issue))["report"]
             if kind == "story" and issue:
-                data = await self._client.get_story(await self._resolve_story_id(issue))
+                data = await self._client.get_story(
+                    await self._resolve_story_id(event, issue)
+                )
                 return data["story"]
             if kind.isdecimal() and 1 <= int(kind) <= HOT_BOARD_SIZE and not issue:
-                return await self._ranked_topic(int(kind))
+                return await self._ranked_topic(event, int(kind))
             raise ValueError(
                 "请使用 /aihot link 1 或 /aihot link daily [日期]。更多用法见 /aihot help。"
             )
@@ -538,7 +611,9 @@ class AihotPlugin(Star):
     @_aihot_group.command("story")
     async def _aihot_story(self, event: AstrMessageEvent, public_id: GreedyStr):
         async def fetch():
-            return await self._client.get_story(await self._resolve_story_id(public_id))
+            return await self._client.get_story(
+                await self._resolve_story_id(event, public_id)
+            )
 
         return await self._run(
             event,
@@ -547,13 +622,13 @@ class AihotPlugin(Star):
             card_builder=build_story_card,
         )
 
-    async def _resolve_story_id(self, arg: str) -> str:
+    async def _resolve_story_id(self, event: AstrMessageEvent, arg: str) -> str:
         """Accept a publicId, a hot-board rank (1-10) or a story page link."""
 
         arg = str(arg or "").strip()
         if arg.isdigit() and 1 <= int(arg) <= HOT_BOARD_SIZE:
             rank = int(arg)
-            topic = await self._ranked_topic(rank)
+            topic = await self._ranked_topic(event, rank)
             if not topic.get("storyPublicId"):
                 raise ValueError(f"热点榜第 {rank} 名暂无事件详情")
             return topic["storyPublicId"]
@@ -566,19 +641,27 @@ class AihotPlugin(Star):
         show = self._show_limit()
         show_links = self._show_links_for_event(event)
 
-        def _search_formatter(data: dict) -> str:
-            if not (data.get("items") or []):
-                return f"AI HOT：没有找到与“{keyword}”相关的动态。"
+        keyword = keyword.strip()
+        prefix, _, rest = keyword.partition(" ")
+        window = "7d"
+        if _WINDOW_TOKEN.fullmatch(prefix):
+            window = prefix
+            keyword = rest.strip()
+        period = f"（{window}）" if window != "7d" else ""
+
+        def format_reply(data: dict) -> str:
+            if not data["items"]:
+                return f"AI HOT{period}：没有找到与“{keyword}”相关的动态。"
             return format_items(
-                data, show, title=f"搜索“{keyword}”", show_links=show_links
+                data, show, title=f"搜索“{keyword}”{period}", show_links=show_links
             )
 
         return await self._run(
             event,
-            lambda: self._client.get_items(q=keyword, mode="all", limit=show),
-            _search_formatter,
+            lambda: self._get_feed(window, q=keyword, mode="all", limit=show),
+            format_reply,
             card_builder=lambda data: build_items_card(
-                data, show, keyword=keyword.strip()
+                data, show, keyword=keyword, window=window
             ),
         )
 
@@ -586,12 +669,11 @@ class AihotPlugin(Star):
     @filter.permission_type(PermissionType.ADMIN)
     async def _aihot_push(self, event: AstrMessageEvent, args: GreedyStr):
         target = str(getattr(event, "unified_msg_origin", "") or "").strip()
-        tokens = str(args or "").split()
-        action = tokens[0].lower() if tokens else "status"
-        kind_tokens = tokens[1:]
-        if action == "status":
-            return event.plain_result(self._push_status_text(target))
         try:
+            action, kinds_arg = _subscription_args("push", args)
+            kind_tokens = kinds_arg.split()
+            if action == "status":
+                return event.plain_result(self._push_status_text(target))
             async with self._push_lock:
                 if action == "on":
                     kinds = _parse_push_kinds(kind_tokens, default=["daily"])
@@ -611,19 +693,12 @@ class AihotPlugin(Star):
                         return event.plain_result(await self._push_off(target))
                     return event.plain_result(await self._push_off_kinds(target, kinds))
                 if action == "clear":
-                    kinds = _parse_push_kinds(kind_tokens, default=None)
-                    if (
-                        kinds is None
-                        and not self._weekly_push_targets
-                        and not self._monthly_push_targets
-                    ):
-                        return event.plain_result(await self._push_clear())
-                    return event.plain_result(await self._push_clear_kinds(kinds))
+                    return event.plain_result(await self._push_clear_all())
         except ValueError as exc:
             return event.plain_result(f"参数有误：{exc}")
         return event.plain_result(
             "用法：/aihot push on [daily|weekly|monthly|all] 开启推送；"
-            "off [类型] 关闭本会话；status 查看状态；clear [类型] 清空所有推送会话。"
+            "off [类型] 关闭本会话；status 查看状态；clear all 清空所有会话的推送。"
         )
 
     def _push_targets_for(self, kind: str) -> list[str]:
@@ -771,20 +846,20 @@ class AihotPlugin(Star):
         await self._save_config()
         return "已关闭 AI HOT 每日推送。"
 
-    async def _push_clear_kinds(self, kinds: list[str] | None) -> str:
-        target_kinds = kinds or list(_PUSH_KIND_ORDER)
-        for kind in target_kinds:
+    async def _push_clear_all(self) -> str:
+        failed = []
+        for kind in _PUSH_KIND_ORDER:
             if not await self._unschedule_push_kind(kind):
-                return (
-                    f"关闭{_PUSH_KIND_LABELS[kind]}失败：定时任务仍保留，未修改配置。"
-                )
+                failed.append(_PUSH_KIND_LABELS[kind])
+                continue
             self._set_push_targets_for(kind, [])
             await self.delete_kv_data(self._push_kv_for(kind))
         if not self._push_targets and self.config.get("push_enable", False):
             self.config["push_enable"] = False
             await self._save_config()
-        names = "、".join(_PUSH_KIND_LABELS[k] for k in target_kinds)
-        return f"已关闭所有会话的 AI HOT {names}。"
+        if failed:
+            return f"关闭{'、'.join(failed)}失败，这些订阅已保留，其余推送已关闭。"
+        return "已关闭所有会话的 AI HOT 定时推送。"
 
     async def _load_push_targets(self, kv_key: str = PUSH_TARGETS_KV) -> list[str]:
         """Load push targets, migrating the single-target key of 1.0.x."""
@@ -862,17 +937,16 @@ class AihotPlugin(Star):
     @filter.permission_type(PermissionType.ADMIN)
     async def _aihot_resetwatch(self, event: AstrMessageEvent, args: GreedyStr):
         target = str(getattr(event, "unified_msg_origin", "") or "").strip()
-        tokens = str(args or "").split()
-        action = tokens[0].lower() if tokens else "status"
-        provider_tokens = tokens[1:]
-        if action == "status":
-            return event.plain_result(self._resetwatch_status_text(target))
-        if action not in ("on", "off", "clear"):
-            return event.plain_result(
-                "用法：/aihot resetwatch on [源...|all] / off [源...|all] / status / clear"
-                "（源可选：codex、claude、antigravity、grok）"
-            )
         try:
+            action, providers_arg = _subscription_args("resetwatch", args)
+            provider_tokens = providers_arg.split()
+            if action == "status":
+                return event.plain_result(self._resetwatch_status_text(target))
+            if action not in ("on", "off", "clear"):
+                return event.plain_result(
+                    "用法：/aihot resetwatch on [源...|all] / off [源...|all] / status / clear all"
+                    "（源可选：codex、claude、antigravity、grok）"
+                )
             if action == "clear":
                 await self._reset_monitor.disable()
                 return event.plain_result("已关闭 AI HOT 重置监控（所有会话）。")
@@ -957,16 +1031,15 @@ class AihotPlugin(Star):
     @filter.permission_type(PermissionType.ADMIN)
     async def _aihot_watch(self, event: AstrMessageEvent, args: GreedyStr):
         target = str(getattr(event, "unified_msg_origin", "") or "").strip()
-        tokens = str(args or "").split()
-        action = tokens[0].lower() if tokens else "status"
-        rule_tokens = tokens[1:]
-        if action == "status":
-            return event.plain_result(self._watch_status_text(target))
-        if action not in ("add", "remove", "del", "off", "clear"):
-            return event.plain_result(
-                "用法：/aihot watch add <关键词|分类...> / remove <关键词|分类...> / off / status / clear"
-            )
         try:
+            action, rules = _subscription_args("watch", args)
+            if action == "status":
+                return event.plain_result(self._watch_status_text(target))
+            if action not in ("add", "remove", "del", "off", "clear"):
+                return event.plain_result(
+                    "用法：/aihot watch add/remove <关键词|分类...> / off / status / clear all\n"
+                    '短语加双引号，例如 /aihot watch add "Claude Code"'
+                )
             if action == "clear":
                 await self._watch_monitor.disable()
                 return event.plain_result("已关闭 AI HOT 动态雷达（所有会话）。")
@@ -976,7 +1049,7 @@ class AihotPlugin(Star):
                 if not await self._watch_monitor.disable(target):
                     return event.plain_result("本会话未订阅 AI HOT 动态雷达。")
                 return event.plain_result("已关闭本会话的 AI HOT 动态雷达。")
-            keywords, categories = _parse_watch_rules(rule_tokens)
+            keywords, categories = _parse_watch_rules(rules)
             if action == "add":
                 added_kw, added_cat = await asyncio.wait_for(
                     self._watch_monitor.add_rules(
@@ -1108,7 +1181,10 @@ class AihotPlugin(Star):
         self._push_lock = asyncio.Lock()
         self._sleep = asyncio.sleep
         self._clock = time.monotonic
-        self._last_query_at: dict[str, float] = {}
+        self._last_query_at: dict[tuple[str, str], float] = {}
+        self._hot_boards: OrderedDict[tuple[str, str], tuple[float, list[dict]]] = (
+            OrderedDict()
+        )
         self._card_links: OrderedDict[tuple[str, str, str], list[str]] = OrderedDict()
 
     async def initialize(self) -> None:
@@ -1161,6 +1237,7 @@ class AihotPlugin(Star):
                         kind,
                     )
         self._card_links.clear()
+        self._hot_boards.clear()
         await self._client.close()
 
     def _make_reset_monitor(self) -> ResetMonitor:
@@ -1562,10 +1639,9 @@ class AihotPlugin(Star):
     ):
         """Run an API call with shared user-facing error handling."""
 
-        wait = self._cooldown_remaining(event)
-        if wait > 0:
-            return event.plain_result(f"操作太频繁，请 {math.ceil(wait)} 秒后再试。")
-        data, err_text = await self._fetch_data(coro_factory)
+        is_admin = getattr(event, "is_admin", None)
+        reader = None if callable(is_admin) and is_admin() else _reader_key(event)
+        data, err_text = await self._fetch_data(coro_factory, reader=reader)
         if err_text is not None:
             return event.plain_result(err_text)
         if card_builder is not None and self._card_render_enabled():
@@ -1621,9 +1697,16 @@ class AihotPlugin(Star):
         result = event.plain_result(chunks[-1])
         return result.use_t2i(False) if plain else result
 
-    async def _fetch_data(self, coro_factory) -> tuple[object | None, str | None]:
+    async def _fetch_data(
+        self, coro_factory, *, reader: tuple[str, str] | None = None
+    ) -> tuple[object | None, str | None]:
         """Fetch raw payload; every failure becomes a short Chinese message."""
 
+        started = self._clock()
+        if reader is not None:
+            wait = self._cooldown_remaining(reader, started)
+            if wait > 0:
+                return None, f"操作太频繁，请 {math.ceil(wait)} 秒后再试。"
         try:
             return (
                 await asyncio.wait_for(coro_factory(), INTERACTIVE_TIMEOUT_SECONDS),
@@ -1632,6 +1715,9 @@ class AihotPlugin(Star):
         except TimeoutError:
             return None, self._busy_text()
         except ValueError as exc:
+            # An older request must not cancel a newer cooldown.
+            if reader is not None and self._last_query_at.get(reader) == started:
+                del self._last_query_at[reader]
             return None, f"参数有误：{exc}"
         except AihotError as exc:
             return None, self._error_text(exc)
@@ -1653,29 +1739,19 @@ class AihotPlugin(Star):
             self.logger.exception("AI HOT reply rendering failed.")
             return "AI HOT 返回的数据格式异常，暂时无法展示。"
 
-    def _cooldown_remaining(self, event) -> float:
-        """Per-user cooldown for query commands; admins are exempt.
-
-        Records the attempt when allowed, so the window starts at each
-        accepted command.
-        """
+    def _cooldown_remaining(self, reader: tuple[str, str], now: float) -> float:
+        """Reserve the cooldown before awaiting a query, or return the time left."""
 
         try:
             cooldown = max(0.0, float(self.config.get("user_cooldown_seconds", 5)))
         except (TypeError, ValueError):
             cooldown = 5.0
-        get_sender = getattr(event, "get_sender_id", None)
-        if cooldown == 0 or not callable(get_sender):
+        if cooldown == 0:
             return 0.0
-        is_admin = getattr(event, "is_admin", None)
-        if callable(is_admin) and is_admin():
-            return 0.0
-        sender = f"{getattr(event, 'unified_msg_origin', '')}|{get_sender()}"
-        now = self._clock()
-        last = self._last_query_at.get(sender)
+        last = self._last_query_at.get(reader)
         if last is not None and now - last < cooldown:
             return cooldown - (now - last)
-        self._last_query_at[sender] = now
+        self._last_query_at[reader] = now
         if len(self._last_query_at) > MAX_COOLDOWN_ENTRIES:
             self._last_query_at = {
                 key: at

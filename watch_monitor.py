@@ -105,8 +105,8 @@ def _match_item(item: dict, sub: dict) -> list[str]:
         if isinstance(source, dict)
         else (source if isinstance(source, str) else "")
     )
-    haystack = " ".join(
-        str(part)
+    fields = [
+        str(part).lower()
         for part in (
             item.get("title"),
             item.get("originalTitle"),
@@ -114,9 +114,10 @@ def _match_item(item: dict, sub: dict) -> list[str]:
             source_name,
         )
         if part
-    ).lower()
+    ]
     for kw in sub.get("keywords", []):
-        if kw.lower() in haystack and kw not in reasons:
+        term = kw.lower()
+        if kw not in reasons and any(term in field for field in fields):
             reasons.append(kw)
     return reasons
 
