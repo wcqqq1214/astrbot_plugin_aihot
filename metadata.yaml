@@ -3,7 +3,7 @@ display_name: AI HOT # 用于展示的名字，方便人类阅读（需要版本
 short_desc: 查 AI HOT 动态、热榜与日报/周报/月报，支持深色卡片、动态雷达和重置监控 # 紧凑 UI 使用的短描述（Optional）
 desc: |
   接入 AI HOT（aihot.news）匿名只读 API（无需 Key），在聊天软件里查 AI 动态、热榜、日报/周报/月报与事件时间线；支持深色卡片图分页渲染、按卡片取原文链接、每日/周报/月报定时推送、关键词与分类动态雷达，以及 Codex/Claude/Antigravity/Grok/MiniMax 额度重置监控。
-version: 1.1.0 # 插件版本号。格式：1.1.1 或者 1.1
+version: 1.2.0 # 插件版本号。格式：1.1.1 或者 1.1
 author: wcqqq1214 # 作者
 repo: https://github.com/wcqqq1214/astrbot_plugin_aihot # 插件的仓库地址
 tags: # 标签列表，用于插件市场分类和搜索（Optional）
