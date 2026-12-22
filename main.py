@@ -13,7 +13,7 @@ import inspect
 import math
 import time
 from collections import OrderedDict
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -124,19 +124,9 @@ _ITEMS_CATEGORY_ALIASES: dict[str, str] = {
     "opinions": "opinion",
     "观点": "opinion",
 }
-_ITEMS_WINDOW_ALIASES: dict[str, str] = {
-    "24h": "24h",
-    "24小时": "24h",
-    "1d": "24h",
-    "today": "24h",
-    "今日": "24h",
-    "今天": "24h",
-    "7d": "7d",
-    "7天": "7d",
-    "week": "7d",
-    "本周": "7d",
-}
-_WINDOW_LABELS = {"24h": "24h", "7d": "7 天"}
+_DAY_MINUTES = 24 * 60
+_MAX_WINDOW_MINUTES = 7 * _DAY_MINUTES
+_WINDOW_MINUTES = {"m": 1, "h": 60, "d": _DAY_MINUTES}
 # Daily reports are dated on the Asia/Shanghai calendar and published around
 # 08:00.  A push that fires before publication re-checks for a while before
 # falling back to the newest report.
@@ -166,17 +156,12 @@ def _beijing_clock(moment: datetime | None) -> str:
 
 
 def _parse_items_args(raw: object) -> tuple[int, str | None, str]:
-    """Parse optional count, category and time window tokens in any order."""
+    """Parse count, category and rolling window in any order."""
 
-    if isinstance(raw, int) and not isinstance(raw, bool):
-        return raw, None, "7d"
-    text = str(raw or "").strip()
-    if not text:
-        return 10, None, "7d"
     limit: int | None = None
     category: str | None = None
     window: str | None = None
-    for token in text.split():
+    for token in str(raw if raw is not None else "").split():
         lower = token.lower()
         if lower.lstrip("+-").isdigit():
             if limit is not None:
@@ -186,14 +171,15 @@ def _parse_items_args(raw: object) -> tuple[int, str | None, str]:
             if category is not None:
                 raise ValueError("只能指定一个分类参数")
             category = _ITEMS_CATEGORY_ALIASES[lower]
-        elif lower in _ITEMS_WINDOW_ALIASES:
+        elif token[-1] in _WINDOW_MINUTES and token[:-1].isdecimal():
             if window is not None:
-                raise ValueError("只能指定一个时间窗口（24h/7d）")
-            window = _ITEMS_WINDOW_ALIASES[lower]
+                raise ValueError("只能指定一个时间窗口")
+            window = token
         else:
             raise ValueError(
                 f"无法识别的筛选参数“{token}”；"
-                "分类可选：模型/产品/产业/论文/技巧/观点，窗口可选：24h/7d"
+                "分类可选：模型/产品/产业/论文/技巧/观点。"
+                "时间窗口仅支持 m、h、d，例如 30m、5h、3d，最长 7d。"
             )
     return (10 if limit is None else limit), category, window or "7d"
 
@@ -302,7 +288,8 @@ def _help_text(show_links: bool = True, card_render: bool = False) -> str:
         )
     return (
         "AI HOT 指令：\n"
-        "· /aihot items [分类] [24h|7d] [数量] 最新动态（分类：模型/产品/产业/论文/技巧/观点）\n"
+        "· /aihot items [分类] [时间窗口] [数量] 精选动态\n"
+        "  分类：模型/产品/产业/论文/技巧/观点，窗口如 30m、5h、3d（默认及最长 7d）\n"
         "· /aihot hot 热点榜\n"
         f"{link_help}"
         "· /aihot daily [YYYY-MM-DD] 日报\n"
@@ -353,19 +340,42 @@ class AihotPlugin(Star):
         async def fetch():
             nonlocal limit, category, window
             limit, category, window = _parse_items_args(args)
-            return await self._client.get_items(
-                limit=min(limit, show), category=category, window=window
+            minutes = int(window[:-1]) * _WINDOW_MINUTES[window[-1]]
+            if not 1 <= minutes <= _MAX_WINDOW_MINUTES:
+                raise ValueError("时间窗口需在 1m 到 7d 之间，例如 30m、5h、3d")
+            api_window = "24h" if minutes <= _DAY_MINUTES else "7d"
+            if minutes in (_DAY_MINUTES, _MAX_WINDOW_MINUTES):
+                return await self._client.get_items(
+                    limit=min(limit, show), category=category, window=api_window
+                )
+
+            # Match the API's published ordering so one page covers the requested limit.
+            data = await self._client.get_items(
+                limit=min(limit, show),
+                category=category,
+                window=api_window,
+                by="published",
             )
+            now = datetime.now(UTC)
+            start = now - timedelta(minutes=minutes)
+            items = []
+            for item in data["items"]:
+                stamp = item.get("publishedAt") or item["discoveredAt"]
+                if start <= datetime.fromisoformat(stamp) <= now:
+                    items.append(item)
+            return {"items": items}
 
         def format_reply(data):
             filters: list[str] = []
             if category:
                 filters.append(CATEGORY_LABELS.get(category, category))
             if window != "7d":
-                filters.append(_WINDOW_LABELS.get(window, window))
+                filters.append(window)
             title = "AI HOT 动态"
             if filters:
                 title += f"（{'｜'.join(filters)}）"
+            if window != "7d" and not data.get("items"):
+                return f"{title}：暂无符合条件的动态。"
             return format_items(
                 data, show, requested=limit, title=title, show_links=show_links
             )

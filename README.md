@@ -25,7 +25,7 @@ AstrBot 本身占用了 `/reset`，所以本插件全部挂在 `/aihot` 下（�
 | 指令 | 说明 |
 | --- | --- |
 | `/aihot` 或 `/aihot help` | 查看指令列表 |
-| `/aihot items [分类] [24h\|7d] [数量]` | 精选动态（默认 10 条、7 天；分类支持 模型/产品/产业/论文/技巧/观点，顺序任意） |
+| `/aihot items [分类] [时间窗口] [数量]` | 精选动态（默认 10 条、7 天，参数顺序任意）。分类支持模型、产品、产业、论文、技巧、观点 |
 | `/aihot search <关键词>` | 搜索近 7 天动态（2–200 字） |
 | `/aihot hot` | 当前热点榜 Top 10 |
 | `/aihot story <名次\|publicId\|链接>` | 事件时间线与 AI 综述；传 1–10 自动对应热榜名次 |
@@ -39,6 +39,7 @@ AstrBot 本身占用了 `/reset`，所以本插件全部挂在 `/aihot` 下（�
 | `/aihot watch add/remove <关键词\|分类...> \| off \| status \| clear` | 管理员订阅精选动态雷达（如 `/aihot watch add DeepSeek 论文`） |
 | `/aihot push on/off [daily\|weekly\|monthly\|all] \| status \| clear` | 管理员在本会话开关定时推送（默认 `daily`） |
 
+- **动态时间窗口**：仅支持正整数加小写单位 `m`（分钟）、`h`（小时）、`d`（天），范围为 `1m` 至 `7d`。`/aihot items 5h` 查看近 5 小时的精选动态，`/aihot items 论文 3d 5` 查看近 3 天最多 5 条论文。每次只请求一页，条数受 `items_show_limit` 限制。24 小时和 7 天沿用 AI HOT 官网时间线，其他窗口按原文发布时间倒序筛选，缺失时按 AI HOT 收录时间计算。
 - **按卡片取原文**：开启 `card_render` 后，精选、搜索、事件三类卡片会按会话和用户各自记住最近一次的链接，取原文无需联网（重启或缓存淘汰后重新查询即可）。热榜名次对应查询时的榜单，要回看同一个事件可以把事件链接或 `publicId` 传给 `story` 或 `link story`；`link` 始终回复可点击的文字，并遵守当前会话的链接显示设置。
 - **LLM 工具**：注册了 `aihot_search_news`、`aihot_latest_daily`、`aihot_hot_topics` 三个工具，日常对话问到 AI 新闻时模型会自动调用，不需要可在 AstrBot WebUI 的函数工具管理里关闭。
 

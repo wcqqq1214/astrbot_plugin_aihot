@@ -547,7 +547,8 @@ def build_items_card(
         row = _feed_item(item, label, hits)
         row["number"] = number
         rows.append(row)
-    period = "近 24 小时" if window == "24h" else "近 7 天"
+    unit = {"m": "分钟", "h": "小时", "d": "天"}[window[-1]]
+    period = f"近 {window[:-1]} {unit}"
     title = (
         f"搜索「{keyword}」"
         if keyword

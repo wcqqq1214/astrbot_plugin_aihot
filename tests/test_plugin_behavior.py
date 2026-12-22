@@ -354,6 +354,44 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await plugin._client.close()
 
+    async def test_items_custom_window_filters_without_narrowing_cached_results(self):
+        from datetime import UTC, datetime, timedelta
+        from unittest.mock import AsyncMock
+
+        plugin = self._push_plugin()
+        self.addAsyncCleanup(plugin._client.close)
+        now = datetime.now(UTC)
+        recent = (now - timedelta(hours=2)).isoformat()
+        older = (now - timedelta(hours=6)).isoformat()
+        plugin._client.get_items = AsyncMock(
+            return_value={
+                "items": [
+                    {"title": "Recent", "publishedAt": None, "discoveredAt": recent},
+                    {"title": "Older", "publishedAt": older, "discoveredAt": recent},
+                ]
+            }
+        )
+        event = _Event("chat")
+        text = await plugin._aihot_items(event, "论文 5h 3")
+        self.assertIn("论文｜5h", text)
+        self.assertIn("Recent", text)
+        self.assertNotIn("Older", text)
+        plugin._client.get_items.assert_awaited_once_with(
+            limit=3, category="paper", window="24h", by="published"
+        )
+        self.assertIn("Older", await plugin._aihot_items(event, "8h 3 论文"))
+
+    async def test_items_rejects_unsupported_units_before_fetching(self):
+        from unittest.mock import AsyncMock
+
+        plugin = self._push_plugin()
+        self.addAsyncCleanup(plugin._client.close)
+        plugin._client.get_items = AsyncMock(return_value={"items": []})
+        event = _Event("chat")
+        for window in ("1s", "1w", "1M"):
+            self.assertIn("参数有误", await plugin._aihot_items(event, window))
+        plugin._client.get_items.assert_not_awaited()
+
     async def test_story_accepts_hot_rank_link_or_public_id(self) -> None:
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
