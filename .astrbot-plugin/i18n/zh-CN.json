@@ -1,0 +1,48 @@
+{
+  "metadata": {
+    "display_name": "AI HOT",
+    "short_desc": "查 AI 动态、热榜和日报/周报/月报，支持卡片图、关键词订阅和额度重置提醒",
+    "desc": "接入 AI HOT（aihot.news）的公开只读接口，无需 Key。直接在聊天里查 AI 动态、热榜、事件时间线和日报/周报/月报，支持深色卡片分页和按卡片取原文；也可开启定时推送、关键词/分类订阅，以及 Codex、Claude、Antigravity、Grok、MiniMax 的额度重置提醒。"
+  },
+  "config": {
+    "items_show_limit": {
+      "description": "单次最多展示的动态条数",
+      "hint": "向 AI HOT 请求的条数也会按这个上限走，最大 30"
+    },
+    "push_enable": {
+      "description": "开启每日推送",
+      "hint": "先在要接收推送的会话里发 /aihot push on；没有订阅会话时启动会自动关掉"
+    },
+    "push_time": {
+      "description": "每日推送时间（HH:MM）",
+      "hint": "AI HOT 日报一般每天 08:00（北京时间）更新"
+    },
+    "push_timezone": {
+      "description": "每日推送时区",
+      "hint": "填 IANA 时区名，如 Asia/Shanghai"
+    },
+    "push_include_hot": {
+      "description": "每日推送附带热点榜"
+    },
+    "show_links": {
+      "description": "回复中显示链接",
+      "hint": "关掉后只保留来源名，不附详情和原文链接"
+    },
+    "hide_links_on_qq_official": {
+      "description": "QQ 官方平台自动隐藏链接",
+      "hint": "QQ 官方机器人默认不发链接，不影响 Telegram、OneBot 等平台；域名报备过可以关掉"
+    },
+    "image_render": {
+      "description": "长文字回复交给 AstrBot 转图",
+      "hint": "指令回复超过 AstrBot 的「文本转图像字数阈值」时转成图片；主动推送不走这里，关闭则跟随全局设置"
+    },
+    "card_render": {
+      "description": "启用深色卡片图",
+      "hint": "把动态、搜索、热榜、事件、报告、重置和订阅提醒渲染成深色卡片（主动推送也会用），太长自动分页，渲染失败就回退到文字；卡片里的原文可以用 /aihot link 取"
+    },
+    "user_cooldown_seconds": {
+      "description": "单用户查询冷却（秒）",
+      "hint": "同一人在同一会话里连续查询的最短间隔，填 0 不限制，管理员不受影响"
+    }
+  }
+}

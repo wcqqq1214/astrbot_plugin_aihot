@@ -1,0 +1,48 @@
+{
+  "metadata": {
+    "display_name": "AI HOT",
+    "short_desc": "Browse AI news, hot topics, and daily/weekly/monthly reports with dark cards, watch alerts, and quota reset reminders.",
+    "desc": "Connects to the public read-only AI HOT (aihot.news) API with no API key required. Query AI news, hot topics, event timelines, and daily/weekly/monthly reports in chat with paginated dark cards and link lookup; supports scheduled digests, keyword/category subscriptions, and quota reset alerts for Codex, Claude, Antigravity, Grok, and MiniMax."
+  },
+  "config": {
+    "items_show_limit": {
+      "description": "Maximum news items per reply",
+      "hint": "Also caps the number of items requested from AI HOT (maximum 30)."
+    },
+    "push_enable": {
+      "description": "Enable daily digest push",
+      "hint": "Run /aihot push on in the target chat first; automatically turns off at startup when no chat is subscribed."
+    },
+    "push_time": {
+      "description": "Daily push time (HH:MM)",
+      "hint": "AI HOT daily reports are typically updated at 08:00 (Asia/Shanghai)."
+    },
+    "push_timezone": {
+      "description": "Daily push timezone",
+      "hint": "IANA timezone name, for example Asia/Shanghai."
+    },
+    "push_include_hot": {
+      "description": "Include hot topics in daily push"
+    },
+    "show_links": {
+      "description": "Include links in replies",
+      "hint": "When disabled, only source names are shown without detail or article URLs."
+    },
+    "hide_links_on_qq_official": {
+      "description": "Auto-hide links on QQ Official",
+      "hint": "QQ Official bots suppress outbound URLs by default without affecting Telegram, OneBot, or other platforms. Disable if your domain is registered."
+    },
+    "image_render": {
+      "description": "Render long text replies via AstrBot T2I",
+      "hint": "Converts command replies longer than AstrBot's text-to-image threshold to images. Does not affect scheduled pushes; disabled follows global settings."
+    },
+    "card_render": {
+      "description": "Enable dark image cards",
+      "hint": "Renders news, searches, hot topics, events, reports, quota resets, and watch alerts as paginated dark cards with automatic text fallback on render failure. Use /aihot link to fetch original URLs."
+    },
+    "user_cooldown_seconds": {
+      "description": "Per-user query cooldown (seconds)",
+      "hint": "Minimum interval between consecutive queries from the same user in one session. Set to 0 to disable; admins are exempt."
+    }
+  }
+}
