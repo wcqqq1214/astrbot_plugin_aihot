@@ -6,11 +6,10 @@ desc: |
 version: 1.2.1 # 插件版本号。格式：1.1.1 或者 1.1
 author: wcqqq1214 # 作者
 repo: https://github.com/wcqqq1214/astrbot_plugin_aihot # 插件的仓库地址
+category: utility
 tags: # 标签列表，用于插件市场分类和搜索（Optional）
   - ai
   - news
   - 日报
   - 聚合
-support_platforms: # 声明支持的平台适配器（Optional）
-  - qq_official
 astrbot_version: ">=4.26.8,<5" # 声明要求的 AstrBot 版本范围（Optional）
